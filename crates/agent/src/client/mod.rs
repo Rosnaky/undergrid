@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// Must be shorter than the election timeout
-const RAFT_RPC_TIMEOUT: Duration = Duration::from_millis(100);
+const RAFT_RPC_TIMEOUT: Duration = Duration::from_millis(250);
 
 async fn raft_rpc<T>(
     call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,

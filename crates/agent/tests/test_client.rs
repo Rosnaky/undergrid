@@ -98,7 +98,8 @@ async fn register_returns_peer_list() {
         .into_inner();
 
     let peer_ids: Vec<String> = resp.peers.iter().map(|p| p.node_id.clone()).collect();
-    assert!(peer_ids.contains(&"node-2".to_string()));
+    // Us and the earlier peer, but not the joiner itself
+    assert_eq!(peer_ids, ["node-2", "leader-1"]);
 }
 
 #[tokio::test]

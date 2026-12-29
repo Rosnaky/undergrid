@@ -18,6 +18,7 @@ dependencies = [
  "runtime",
  "scheduler",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "tonic",

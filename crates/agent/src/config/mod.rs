@@ -10,7 +10,6 @@ use crate::config::config_error::ConfigError;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub node_id: String,
-    pub bind_address: String,
     pub port: u16,
     pub heartbeat_interval_secs: u64,
 }
@@ -48,7 +47,6 @@ impl NodeConfig {
 
         let config = NodeConfig {
             node_id: Uuid::new_v4().to_string(),
-            bind_address: "0.0.0.0".to_string(),
             port: 7070,
             heartbeat_interval_secs: 5,
         };

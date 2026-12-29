@@ -1,13 +1,14 @@
 # Undergrid
 An easy to use locally hostable decentralized cloud capable of running on heterogeneous machines, with an automatic load balancer and parallelizer to automatically split tasks between nodes.
 
-Every machine on the network runs the same binary. Nodes find each other over mDNS, elect a leader with Raft, and report their CPU, memory, and disk to that leader. Submit a job of Docker tasks to any node and the leader places each task on whichever machine fits it best, respecting the dependency graph between tasks.
+Every machine on the network runs the same binary. Nodes find each other over [Tailscale](https://tailscale.com) (or mDNS on one local network), elect a leader with Raft, and report their CPU, memory, and disk to that leader. Submit a job of Docker tasks to any node and the leader places each task on whichever machine fits it best, respecting the dependency graph between tasks.
 
 ## Requirements
 ```
 rust
 docker
 protobuf-compiler
+tailscale (to connect more than one machine)
 ```
 
 ## Running a node
@@ -16,12 +17,14 @@ Clone the repository
 git clone https://github.com/Rosnaky/undergrid.git
 ```
 
-Start a node on a port. Currently only supports local networks.
+Join each machine to the same tailnet with `tailscale up`, then start a node on it. Use the same port on every machine.
 ```
 cargo run -p agent -- --port <PORT>
 ```
 
-Start more nodes the same way, on other ports or other machines. They discover each other automatically and manage joins and departures through Raft consensus, so there is nothing to configure.
+The node listens only on the machine's Tailscale address, so it is not reachable from the local network or the internet. Every 10 seconds it looks for agents on the other online machines of the tailnet. Joins and departures are managed through Raft consensus.
+
+Without Tailscale the node listens on `127.0.0.1`. This is handy for trying several nodes on one machine, each on its own port. To use another network, pass this machine's address on it with `--bind <IP>`. Such nodes find each other over mDNS.
 
 ## Submitting a job
 A job is a TOML file listing Docker tasks and what each one needs. Tasks with `depends_on` wait for their dependencies to finish; everything else runs in parallel across the cluster.
@@ -57,20 +60,20 @@ DISCORD_TOKEN = ""
 DB_URL = ""
 ```
 
-Send it to any node on the network, it doesn't have to be the leader. Requests are forwarded for you.
+Send it to any node on the network, it doesn't have to be the leader. Requests are forwarded for you. `<NODE_IP>` is the node's Tailscale address (`tailscale ip -4`), or `127.0.0.1` without Tailscale.
 ```
-cargo run -p cli -- --node http://127.0.0.1:<PORT> submit path/to/test-job.toml
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> submit path/to/test-job.toml
 ```
 
 Then check on it
 ```
-cargo run -p cli -- --node http://127.0.0.1:<PORT> status <job_id>
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> status <job_id>
 ```
 
 ## Architecture
 Nodes talk to each other over gRPC, with the message and service definitions in `proto/undergrid.proto`.
 
-A node advertises itself as `_undergrid._tcp.local.` and browses for the same, registering with any peer it finds. Raft then decides who leads: followers send heartbeats with their latest resource snapshot, and a leader that stops hearing from a peer for ten seconds drops it from the cluster.
+A node reads the online machines from `tailscale status` and registers with every agent it finds there. Without Tailscale it advertises itself as `_undergrid._tcp.local.` over mDNS and browses for the same. Raft then decides who leads: followers send heartbeats with their latest resource snapshot, and a leader that stops hearing from a peer for ten seconds drops it from the cluster.
 
 The leader owns every job. It walks the task graph each tick, hands the ready tasks to the DRF scheduler along with what each node has free, and dispatches the resulting assignments. The scheduler orders tasks by their dominant resource share and places each one on the node it fits most tightly, so small tasks aren't starved by large ones and the cluster stays packed. Receiving nodes run the container through `docker run` and report stdout, stderr, and the exit code back to the leader, which advances the job until every task has finished or one has failed.
 
