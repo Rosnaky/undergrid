@@ -38,11 +38,8 @@ pub struct NodeAgentService {
 }
 
 impl NodeAgentService {
-    pub fn new(state: Arc<RwLock<NodeState>>) -> Self {
-        Self {
-            state,
-            client_pool: ClientPool::new(),
-        }
+    pub fn new(state: Arc<RwLock<NodeState>>, client_pool: ClientPool) -> Self {
+        Self { state, client_pool }
     }
 }
 
