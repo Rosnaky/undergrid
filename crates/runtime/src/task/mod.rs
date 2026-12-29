@@ -7,15 +7,12 @@ use crate::task::task_error::TaskError;
 pub mod task_error;
 
 pub type TaskId = String;
-pub type HealthCheck = String;
 
 #[derive(Clone, Debug)]
 pub enum TaskKind {
     /// Run to completion
     Batch { timeout_s: Duration },
     Service {
-        /// Health check endpoint
-        health_check: Option<HealthCheck>,
         restart_policy: RestartPolicy,
         /// Ports to expose
         port: Vec<PortMapping>,
@@ -41,7 +38,6 @@ pub enum RestartPolicy {
     Retries {
         /// Maximum retries
         max_retries: u64,
-        retry_delay_s: u64,
     },
     None,
 }

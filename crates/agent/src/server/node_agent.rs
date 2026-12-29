@@ -582,11 +582,12 @@ impl NodeAgent for NodeAgentService {
             }
         }
 
-        let job_status = {
-            let s = self.state.read().await;
-            s.orchestrator.get_job_status(&job_id)
-        };
+        let s = self.state.read().await;
+        let mut resp = GetJobStatusResponse::from(s.orchestrator.get_job_status(&job_id));
+        if let Some(reason) = s.orchestrator.get_waiting_reason(&job_id) {
+            resp.error = reason.clone();
+        }
 
-        Ok(Response::new(job_status.into()))
+        Ok(Response::new(resp))
     }
 }

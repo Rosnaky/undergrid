@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 use crate::{
     executor::executor_error::ExecutorError,
-    task::{TaskKind, TaskOutput, TaskSpec},
+    task::{Protocol, RestartPolicy, TaskKind, TaskOutput, TaskSpec},
 };
 
 /// stdout and stderr must fit in one gRPC message (4 MiB)
@@ -48,7 +48,7 @@ impl Executor {
             .arg("--cpus")
             .arg(spec.resources.cpu_cores.to_string())
             .arg("--memory")
-            .arg(format!("{}m", spec.resources.memory_bytes / 1_048_576))
+            .arg(format!("{}b", spec.resources.memory_bytes))
             .arg("--name")
             .arg(&container_name);
 
@@ -57,17 +57,28 @@ impl Executor {
             TaskKind::Batch { .. } => {
                 cmd.arg("--rm");
             }
-            TaskKind::Service { .. } => {
-                cmd.arg("-d");
-            }
-        }
-
-        if let TaskKind::Service { port, .. } = &spec.kind {
-            for mapping in port {
-                cmd.arg("-p").arg(format!(
-                    "{}:{}",
-                    mapping.container_port, mapping.container_port
-                ));
+            TaskKind::Service {
+                restart_policy,
+                port,
+            } => {
+                cmd.arg("-d").arg("--restart").arg(match restart_policy {
+                    RestartPolicy::Always => "always".to_string(),
+                    // Docker retries forever on 0
+                    RestartPolicy::None | RestartPolicy::Retries { max_retries: 0 } => {
+                        "no".to_string()
+                    }
+                    RestartPolicy::Retries { max_retries } => format!("on-failure:{}", max_retries),
+                });
+                for mapping in port {
+                    let protocol = match mapping.protocol {
+                        Protocol::UDP => "udp",
+                        Protocol::TCP => "tcp",
+                    };
+                    cmd.arg("-p").arg(format!(
+                        "{}:{}/{}",
+                        mapping.container_port, mapping.container_port, protocol
+                    ));
+                }
             }
         }
 

@@ -80,11 +80,9 @@ fn make_proto_service_task(id: &str, deps: Vec<&str>) -> TaskSpec {
         gpu: false,
         depends_on: deps.into_iter().map(String::from).collect(),
         kind: Some(task_spec::Kind::Service(Service {
-            health_check: "/health".to_string(),
             restart_config: Some(RestartConfig {
                 policy: 0, // ALWAYS
                 max_retries: 0,
-                retry_delay_s: 0,
             }),
             ports: vec![ProtoPortMapping {
                 container_port: 80,
@@ -2020,11 +2018,9 @@ async fn service_task_with_restart_policy_retries() {
         gpu: false,
         depends_on: vec![],
         kind: Some(task_spec::Kind::Service(Service {
-            health_check: String::new(),
             restart_config: Some(RestartConfig {
                 policy: 1, // RETRIES
                 max_retries: 3,
-                retry_delay_s: 5,
             }),
             ports: vec![],
         })),
@@ -2032,26 +2028,12 @@ async fn service_task_with_restart_policy_retries() {
 
     let spec = runtime::task::TaskSpec::try_from(proto_task).unwrap();
     match &spec.kind {
-        runtime::task::TaskKind::Service {
-            restart_policy,
-            health_check,
-            ..
-        } => {
-            match restart_policy {
-                runtime::task::RestartPolicy::Retries {
-                    max_retries,
-                    retry_delay_s,
-                } => {
-                    assert_eq!(*max_retries, 3);
-                    assert_eq!(*retry_delay_s, 5);
-                }
-                other => panic!("Expected Retries, got {:?}", other),
+        runtime::task::TaskKind::Service { restart_policy, .. } => match restart_policy {
+            runtime::task::RestartPolicy::Retries { max_retries } => {
+                assert_eq!(*max_retries, 3);
             }
-            assert!(
-                health_check.is_none(),
-                "Empty health_check should map to None"
-            );
-        }
+            other => panic!("Expected Retries, got {:?}", other),
+        },
         other => panic!("Expected Service, got {:?}", other),
     }
 }

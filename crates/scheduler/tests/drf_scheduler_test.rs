@@ -177,3 +177,11 @@ fn three_tasks_two_nodes_one_waits() {
     assert_eq!(assignments.len(), 2);
     assert_eq!(errors.len(), 1);
 }
+
+#[test]
+fn task_without_requirements_is_placed() {
+    let spec = make_spec("a", 0.0, 0, 0, false, vec![]);
+    let nodes = vec![make_node("n1", 4.0, 1000, 1000, false)];
+    let (assignments, _) = DrfScheduler.schedule(&[&spec], &nodes).unwrap();
+    assert_eq!(assignments.len(), 1);
+}

@@ -631,3 +631,34 @@ fn old_finished_jobs_are_forgotten() {
     assert_eq!(orch.jobs.len(), 100);
     assert!(!orch.jobs.contains_key("job-0"));
 }
+
+#[test]
+fn submit_job_with_impossible_resources_fails() {
+    let mut orch = Orchestrator::new(DrfScheduler);
+    for (cpu, mem) in [(0.0, 512), (-1.0, 512), (f64::NAN, 512), (1.0, 0)] {
+        let task = make_task_with_resources("a", vec![], cpu, mem, 0);
+        assert!(orch.submit_job(make_job_spec("job-1", vec![task])).is_err());
+    }
+
+    let (id, mut task) = make_task("a", vec![]);
+    task.spec.resources.gpu = true;
+    assert!(
+        orch.submit_job(make_job_spec("job-1", vec![(id, task)]))
+            .is_err()
+    );
+}
+
+#[test]
+fn waiting_reason_is_kept_until_the_task_fits() {
+    let mut orch = Orchestrator::new(DrfScheduler);
+    let big = make_task_with_resources("big", vec![], 3.0, 512, 0);
+    orch.submit_job(make_job_spec("job-1", vec![big])).unwrap();
+
+    let mut nodes = make_nodes(1);
+    nodes[0].available_cpu = 2.0;
+    orch.schedule_ready_tasks("job-1", &nodes);
+    assert!(orch.get_waiting_reason("job-1").unwrap().contains("big"));
+
+    assert_eq!(orch.schedule_ready_tasks("job-1", &make_nodes(1)).len(), 1);
+    assert!(orch.get_waiting_reason("job-1").is_none());
+}
