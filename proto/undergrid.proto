@@ -34,7 +34,6 @@ enum RestartPolicy {
 message RestartConfig {
     RestartPolicy policy = 1;
     uint64 max_retries = 2;
-    reserved 3;
 }
 
 message PortMapping {
@@ -43,7 +42,6 @@ message PortMapping {
 }
 
 message Service {
-    reserved 1;
     RestartConfig restart_config = 2;
     repeated PortMapping ports = 5;
 }
