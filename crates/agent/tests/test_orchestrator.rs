@@ -104,18 +104,21 @@ fn submit_job_with_missing_dep_fails() {
 }
 
 #[test]
-fn submit_duplicate_job_id_overwrites() {
+fn submit_duplicate_job_id_rejected_until_finished() {
     let mut orch = Orchestrator::new(DrfScheduler);
-    let spec1 = make_job_spec("job-1", vec![make_task("a", vec![])]);
-    let spec2 = make_job_spec(
-        "job-1",
-        vec![make_task("x", vec![]), make_task("y", vec![])],
-    );
+    let submit = |orch: &mut Orchestrator| {
+        orch.submit_job(make_job_spec("job-1", vec![make_task("a", vec![])]))
+    };
 
-    orch.submit_job(spec1).unwrap();
-    orch.submit_job(spec2).unwrap();
+    submit(&mut orch).unwrap();
+    assert!(submit(&mut orch).is_err(), "pending");
+    orch.schedule_ready_tasks("job-1", &make_nodes(1));
+    assert!(submit(&mut orch).is_err(), "running");
 
-    assert_eq!(orch.jobs["job-1"].spec.tasks.len(), 2);
+    orch.handle_task_result(&"job-1".to_string(), &"a".to_string(), true, make_output(0))
+        .unwrap();
+    assert!(orch.complete_job(&"job-1".to_string()));
+    assert!(submit(&mut orch).is_ok(), "finished");
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -131,16 +134,9 @@ fn ready_tasks_returns_roots() {
     ))
     .unwrap();
 
-    let ready = orch.get_ready_tasks(&"job-1".to_string());
+    let ready = orch.jobs["job-1"].get_ready_tasks();
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0], "a");
-}
-
-#[test]
-fn ready_tasks_returns_empty_for_unknown_job() {
-    let orch = Orchestrator::new(DrfScheduler);
-    let ready = orch.get_ready_tasks(&"nonexistent".to_string());
-    assert!(ready.is_empty());
 }
 
 #[test]
@@ -156,7 +152,7 @@ fn ready_tasks_all_independent() {
     ))
     .unwrap();
 
-    let ready = orch.get_ready_tasks(&"job-1".to_string());
+    let ready = orch.jobs["job-1"].get_ready_tasks();
     assert_eq!(ready.len(), 3);
 }
 
@@ -529,8 +525,9 @@ fn dag_stops_on_failed_task() {
     let d = orch.schedule_ready_tasks("job-1", &nodes);
     assert!(d.is_empty());
 
-    // Job is not fully complete (C is still Pending), but can't make progress
-    assert!(!orch.is_job_complete("job-1"));
+    // C is still Pending but can never run, so the job is over
+    assert!(orch.complete_job(&"job-1".to_string()));
+    assert!(matches!(orch.jobs["job-1"].state, JobState::Failed { .. }));
 }
 
 #[test]
@@ -550,4 +547,51 @@ fn multiple_jobs_independent() {
     assert_eq!(d2.len(), 1);
     assert_eq!(d1[0].0.id, "a");
     assert_eq!(d2[0].0.id, "x");
+}
+
+#[test]
+fn job_fails_when_rest_is_blocked_by_failed_task() {
+    let mut orch = Orchestrator::new(DrfScheduler);
+    let job = "job-1".to_string();
+    orch.submit_job(make_job_spec(
+        "job-1",
+        vec![make_task("a", vec![]), make_task("b", vec!["a"])],
+    ))
+    .unwrap();
+    orch.schedule_ready_tasks("job-1", &make_nodes(1));
+    orch.handle_task_result(&job, &"a".to_string(), false, make_output(1))
+        .unwrap();
+
+    assert!(orch.complete_job(&job));
+    match orch.get_job_status("job-1") {
+        Some(JobState::Failed { error, .. }) => assert!(error.contains("a: exit code 1")),
+        _ => panic!("job should be failed"),
+    }
+}
+
+#[test]
+fn lost_tasks_run_again_and_first_result_counts() {
+    let mut orch = Orchestrator::new(DrfScheduler);
+    let (job, task) = ("job-1".to_string(), "a".to_string());
+    orch.submit_job(make_job_spec("job-1", vec![make_task("a", vec![])]))
+        .unwrap();
+    orch.schedule_ready_tasks("job-1", &make_nodes(1));
+
+    orch.requeue_lost_tasks(|id| id == "node-0");
+    assert!(matches!(
+        orch.jobs["job-1"].spec.tasks["a"].state,
+        TaskState::Running { .. }
+    ));
+
+    orch.requeue_lost_tasks(|_| false);
+    assert_eq!(orch.schedule_ready_tasks("job-1", &make_nodes(1)).len(), 1);
+
+    orch.handle_task_result(&job, &task, true, make_output(0))
+        .unwrap();
+    orch.handle_task_result(&job, &task, false, make_output(1))
+        .unwrap();
+    assert!(matches!(
+        orch.jobs["job-1"].spec.tasks["a"].state,
+        TaskState::Completed { .. }
+    ));
 }

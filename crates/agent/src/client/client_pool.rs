@@ -1,8 +1,8 @@
 use mesh::undergrid::node_agent_client::NodeAgentClient;
 use tokio::sync::RwLock;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::client::client_error::ClientError;
 
@@ -32,9 +32,13 @@ impl ClientPool {
             }
         }
 
-        let client = NodeAgentClient::connect(addr.to_string())
-            .await
-            .map_err(|e| ClientError::ConnectionError(e.to_string()))?;
+        // Lazy so that raft timeouts do not cancel the connection
+        let channel = Endpoint::from_shared(addr.to_string())
+            .map_err(|e| ClientError::ConnectionError(e.to_string()))?
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(10))
+            .connect_lazy();
+        let client = NodeAgentClient::new(channel);
 
         let mut cache = self.cache.write().await;
         cache.insert(addr.to_string(), client.clone());

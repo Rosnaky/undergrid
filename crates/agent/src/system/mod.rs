@@ -9,7 +9,6 @@ use crate::system::system_error::SystemError;
 pub struct CpuInfo {
     pub cpu_cores: usize,
     pub cpu_usage_pct: f64,
-    pub cpu_freq_mhz: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -91,21 +90,9 @@ impl SystemSnapshot {
             ));
         }
 
-        let cpu_freq_mhz: f64 = contents
-            .lines()
-            .find(|line| line.starts_with("cpu MHz"))
-            .ok_or_else(|| SystemError::ParseError("cpu MHz not found".into()))?
-            .split(':')
-            .nth(1)
-            .ok_or_else(|| SystemError::ParseError("cpu MHz malformed".into()))?
-            .trim()
-            .parse()
-            .map_err(|e| SystemError::ParseError(format!("Bad cpu MHz value: {}", e)))?;
-
         Ok(CpuInfo {
             cpu_cores,
             cpu_usage_pct: 0.0,
-            cpu_freq_mhz,
         })
     }
 

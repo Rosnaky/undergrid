@@ -150,7 +150,6 @@ async fn set_fake_resources(state: &Arc<RwLock<NodeState>>) {
         cpu: CpuInfo {
             cpu_cores: 4,
             cpu_usage_pct: 10.0,
-            cpu_freq_mhz: 1.0,
         },
         memory: MemoryInfo {
             memory_total_bytes: 8_000_000,
@@ -2186,4 +2185,160 @@ async fn multiple_jobs_scheduled_independently() {
     shutdown_node(n1);
     shutdown_node(n2);
     shutdown_node(n3);
+}
+
+#[tokio::test]
+async fn failed_dispatch_puts_task_back_to_pending() {
+    // The node leads but nothing listens on its port, so the dispatch must fail
+    let state = Arc::new(RwLock::new(NodeState::new(
+        "A".to_string(),
+        "test-host".to_string(),
+        "127.0.0.1".to_string(),
+        allocate_port(),
+        Orchestrator::new(DrfScheduler),
+    )));
+    set_fake_resources(&state).await;
+    {
+        let mut s = state.write().await;
+        s.raft.role = raft::Role::Leader;
+        submit_tasks_to_orchestrator(&mut s, "job-1", vec![make_proto_task("a", vec![])]);
+    }
+
+    agent::node::runner::handle_orchestrator_tick(&state, &ClientPool::new()).await;
+
+    let s = state.read().await;
+    assert!(matches!(
+        s.orchestrator.jobs["job-1"].spec.tasks["a"].state,
+        runtime::task::TaskState::Pending
+    ));
+}
+
+#[tokio::test]
+async fn silent_peer_does_not_stall_the_raft_tick() {
+    // Accepts connections but never answers, like a sleeping machine
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let n = start_node("A", allocate_port()).await;
+    {
+        let mut s = n.state.write().await;
+        s.raft.add_peer(make_peer("silent", port));
+        s.raft.role = raft::Role::Leader;
+    }
+
+    let start = Instant::now();
+    agent::node::runner::handle_raft_tick(&n.state, &ClientPool::new()).await;
+    assert!(start.elapsed() < Duration::from_millis(150));
+
+    shutdown_node(n);
+}
+
+#[tokio::test]
+async fn leader_that_steps_down_mid_tick_sends_no_heartbeats() {
+    // The silent peer holds the tick open while it waits for RemovePeer
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    {
+        let mut s = a.state.write().await;
+        s.raft.add_peer(make_peer("silent", silent_port));
+        s.raft.add_peer(make_peer("B", b.port));
+        s.raft.add_peer(make_peer("offline", allocate_port()));
+        s.raft.role = raft::Role::Leader;
+    }
+    backdate_peer_last_seen(
+        &a.state,
+        "offline",
+        Duration::from_millis(OFFLINE_TIMEOUT_MS + 1),
+    )
+    .await;
+
+    let state = a.state.clone();
+    let tick = tokio::spawn(async move {
+        agent::node::runner::handle_raft_tick(&state, &ClientPool::new()).await;
+    });
+    sleep(Duration::from_millis(30)).await;
+    a.state
+        .write()
+        .await
+        .raft
+        .handle_vote_request("C".to_string(), 5);
+    tick.await.unwrap();
+
+    assert_eq!(b.state.read().await.raft.leader_id, None);
+
+    shutdown_node(a);
+    shutdown_node(b);
+}
+
+#[tokio::test]
+async fn sleeping_minority_does_not_prevent_a_stable_leader() {
+    let silent = [
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+    ];
+    let mut nodes = vec![];
+    for id in ["A", "B", "C"] {
+        nodes.push(start_node(id, allocate_port()).await);
+    }
+    for node in &nodes {
+        let mut s = node.state.write().await;
+        for (i, listener) in silent.iter().enumerate() {
+            let port = listener.local_addr().unwrap().port();
+            s.raft.add_peer(make_peer(&format!("silent-{i}"), port));
+        }
+    }
+    wire_peers(&nodes.iter().collect::<Vec<_>>()).await;
+
+    let mut ticks = tokio::task::JoinSet::new();
+    for node in &nodes {
+        let state = node.state.clone();
+        ticks.spawn(async move {
+            let pool = ClientPool::new();
+            run_raft_ticks(&[&state], &pool, Duration::from_secs(60)).await;
+        });
+    }
+
+    let states: Vec<_> = nodes.iter().map(|n| &n.state).collect();
+    let mut agreed = 0;
+    for _ in 0..100 {
+        sleep(Duration::from_millis(30)).await;
+        if count_leaders(&states).await == 1 && all_agree_on_leader(&states).await {
+            agreed += 1;
+        }
+    }
+    assert!(agreed > 50, "agreed on a leader {agreed} of 100 times");
+
+    for node in nodes {
+        shutdown_node(node);
+    }
+}
+
+#[tokio::test]
+async fn submit_is_rejected_when_leadership_is_lost_midway() {
+    let n = start_node("A", allocate_port()).await;
+    n.state.write().await.raft.role = raft::Role::Leader;
+
+    // The lock is fair, so the role changes between the two checks
+    let guard = n.state.write().await;
+    let addr = format!("http://127.0.0.1:{}", n.port);
+    let submit = tokio::spawn(async move {
+        let task = runtime::task::TaskSpec::try_from(make_proto_task("a", vec![])).unwrap();
+        agent::client::submit_job(&ClientPool::new(), &addr, "job-1".to_string(), vec![task]).await
+    });
+    sleep(Duration::from_millis(200)).await;
+    let state = n.state.clone();
+    let demote = tokio::spawn(async move {
+        state.write().await.raft.role = raft::Role::Follower;
+    });
+    sleep(Duration::from_millis(50)).await;
+    drop(guard);
+    demote.await.unwrap();
+
+    let resp = submit.await.unwrap().unwrap();
+    assert!(!resp.accepted);
+    assert_eq!(resp.error, "Leader changed, submit again.");
+    assert!(n.state.read().await.orchestrator.jobs.is_empty());
+
+    shutdown_node(n);
 }

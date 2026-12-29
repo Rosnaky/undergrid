@@ -1,7 +1,7 @@
 pub mod client_error;
 pub mod client_pool;
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 
 use mesh::undergrid::{
     AddPeerRequest, AddPeerResponse, AppendEntriesRequest, AppendEntriesResponse,
@@ -21,6 +21,19 @@ use crate::{
     node::state::NodeState,
 };
 
+/// Must be shorter than the election timeout
+const RAFT_RPC_TIMEOUT: Duration = Duration::from_millis(100);
+
+async fn raft_rpc<T>(
+    call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<T, ClientError> {
+    tokio::time::timeout(RAFT_RPC_TIMEOUT, call)
+        .await
+        .map_err(|_| ClientError::QueryError("timed out".to_string()))?
+        .map(tonic::Response::into_inner)
+        .map_err(|e| ClientError::QueryError(e.to_string()))
+}
+
 pub async fn register_with_leader(
     pool: &ClientPool,
     addr: &str,
@@ -36,14 +49,7 @@ pub async fn register_with_leader(
             hostname: s.hostname.clone(),
             ip_address: s.bind_address.clone(),
             port: s.port as u32,
-            resources: s.last_snapshot.as_ref().map(|snap| ResourceSnapshot {
-                cpu_cores: snap.cpu.cpu_cores as u64,
-                cpu_usage_pct: snap.cpu.cpu_usage_pct,
-                memory_total_bytes: snap.memory.memory_total_bytes,
-                memory_available_bytes: snap.memory.memory_available_bytes,
-                disk_total_bytes: snap.disk.disk_total_bytes,
-                disk_available_bytes: snap.disk.disk_available_bytes,
-            }),
+            resources: s.last_snapshot.as_ref().map(ResourceSnapshot::from),
         }),
     };
 
@@ -68,14 +74,7 @@ pub async fn send_heartbeat(
 
     let request = HeartbeatRequest {
         node_id: s.raft.node_id.clone(),
-        resources: s.last_snapshot.as_ref().map(|snap| ResourceSnapshot {
-            cpu_cores: snap.cpu.cpu_cores as u64,
-            cpu_usage_pct: snap.cpu.cpu_usage_pct,
-            memory_total_bytes: snap.memory.memory_total_bytes,
-            memory_available_bytes: snap.memory.memory_available_bytes,
-            disk_total_bytes: snap.disk.disk_total_bytes,
-            disk_available_bytes: snap.disk.disk_available_bytes,
-        }),
+        resources: s.last_snapshot.as_ref().map(ResourceSnapshot::from),
         running_tasks: s.running_tasks.clone(),
     };
 
@@ -100,12 +99,7 @@ pub async fn send_vote_request(
 
     let request = VoteRequest { term, candidate_id };
 
-    let response = client
-        .vote(request)
-        .await
-        .map_err(|e| ClientError::QueryError(e.to_string()))?;
-
-    Ok(response.into_inner())
+    raft_rpc(client.vote(request)).await
 }
 
 pub async fn send_append_entries(
@@ -118,12 +112,7 @@ pub async fn send_append_entries(
 
     let request = AppendEntriesRequest { term, leader_id };
 
-    let response = client
-        .append_entries(request)
-        .await
-        .map_err(|e| ClientError::QueryError(e.to_string()))?;
-
-    Ok(response.into_inner())
+    raft_rpc(client.append_entries(request)).await
 }
 
 pub async fn add_peer(
@@ -154,12 +143,7 @@ pub async fn remove_peer(
 
     let request = RemovePeerRequest { peer_node_id };
 
-    let response = client
-        .remove_peer(request)
-        .await
-        .map_err(|e| ClientError::QueryError(e.to_string()))?;
-
-    Ok(response.into_inner())
+    raft_rpc(client.remove_peer(request)).await
 }
 
 pub async fn submit_job(

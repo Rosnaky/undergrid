@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use mesh::undergrid::{
     AddPeerRequest, AddPeerResponse, AppendEntriesRequest, AppendEntriesResponse,
@@ -22,6 +26,9 @@ use crate::{
     node::state::NodeState,
     system::SystemSnapshot,
 };
+
+const REPORT_ATTEMPTS: u32 = 30;
+const REPORT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub struct NodeAgentService {
     state: Arc<RwLock<NodeState>>,
@@ -73,17 +80,7 @@ impl NodeAgent for NodeAgentService {
             hostname: node_info.hostname.clone(),
             ip_address: node_info.ip_address.clone(),
             port: node_info.port,
-            resources: match state.last_snapshot.clone() {
-                Some(s) => Some(ResourceSnapshot {
-                    cpu_cores: s.cpu.cpu_cores as u64,
-                    cpu_usage_pct: s.cpu.cpu_usage_pct,
-                    memory_total_bytes: s.memory.memory_total_bytes,
-                    memory_available_bytes: s.memory.memory_available_bytes,
-                    disk_total_bytes: s.disk.disk_total_bytes,
-                    disk_available_bytes: s.disk.disk_available_bytes,
-                }),
-                _ => None,
-            },
+            resources: state.last_snapshot.as_ref().map(ResourceSnapshot::from),
         };
         drop(state);
 
@@ -290,7 +287,7 @@ impl NodeAgent for NodeAgentService {
         let mesh_task_spec = req
             .task_spec
             .ok_or_else(|| Status::invalid_argument("Missing task_spec"))?;
-        let task_spec = TaskSpec::try_from(mesh_task_spec).unwrap();
+        let task_spec = TaskSpec::try_from(mesh_task_spec).map_err(Status::invalid_argument)?;
         let job_id = req.job_id.clone();
 
         let state = self.state.clone();
@@ -310,37 +307,42 @@ impl NodeAgent for NodeAgentService {
                 }
             };
 
-            let leader_addr: Option<String> = {
-                let s = state.read().await;
-                if matches!(s.raft.role, Role::Leader) {
-                    Some(format!("http://{}:{}", s.bind_address, s.port))
-                } else {
-                    s.raft
-                        .peers
-                        .iter()
-                        .find(|p| Some(&p.node_id) == s.raft.leader_id.as_ref())
-                        .map(|p| p.addr())
+            let output = result.unwrap_or_default();
+            // Leader may change between attempts
+            for _ in 0..REPORT_ATTEMPTS {
+                let (node_id, leader_addr) = {
+                    let s = state.read().await;
+                    let addr = if matches!(s.raft.role, Role::Leader) {
+                        Some(format!("http://{}:{}", s.bind_address, s.port))
+                    } else {
+                        s.raft
+                            .leader_id
+                            .as_ref()
+                            .and_then(|id| s.raft.get_peer_addr(id))
+                    };
+                    (s.raft.node_id.clone(), addr)
+                };
+
+                if let Some(addr) = leader_addr {
+                    match report_task_result(
+                        &pool,
+                        &addr,
+                        node_id,
+                        job_id.clone(),
+                        task_spec.id.clone(),
+                        output.clone(),
+                        executed,
+                        error.clone(),
+                    )
+                    .await
+                    {
+                        Ok(_) => return,
+                        Err(e) => tracing::warn!("Reporting task {} failed: {}", task_spec.id, e),
+                    }
                 }
-            };
-
-            let node_id: String = {
-                let s = state.read().await;
-                s.raft.node_id.clone()
-            };
-
-            if let Some(addr) = leader_addr {
-                let _ = report_task_result(
-                    &pool,
-                    &addr,
-                    node_id,
-                    job_id,
-                    task_spec.id,
-                    result.unwrap_or_default(),
-                    executed,
-                    error,
-                )
-                .await;
+                tokio::time::sleep(REPORT_RETRY_DELAY).await;
             }
+            tracing::error!("Gave up reporting task {}", task_spec.id);
         });
 
         Ok(Response::new(DispatchTaskResponse {
@@ -359,8 +361,9 @@ impl NodeAgent for NodeAgentService {
         let mesh_task_specs = req.tasks;
         let task_specs: Vec<TaskSpec> = mesh_task_specs
             .into_iter()
-            .map(|task| TaskSpec::try_from(task).unwrap())
-            .collect();
+            .map(TaskSpec::try_from)
+            .collect::<Result<_, _>>()
+            .map_err(Status::invalid_argument)?;
 
         {
             let s = self.state.read().await;
@@ -402,6 +405,12 @@ impl NodeAgent for NodeAgentService {
 
         let submit_job_res = {
             let mut state = self.state.write().await;
+            if !matches!(state.raft.role, Role::Leader) {
+                return Ok(Response::new(SubmitJobResponse {
+                    accepted: false,
+                    error: "Leader changed, submit again.".to_string(),
+                }));
+            }
             state.orchestrator.submit_job(job_spec)
         };
 
@@ -431,7 +440,11 @@ impl NodeAgent for NodeAgentService {
         let proto_output = req
             .output
             .ok_or_else(|| Status::invalid_argument("Missing output"))?;
-        let task_output = TaskOutput::from(proto_output);
+        let mut task_output = TaskOutput::from(proto_output);
+        if !req.executed {
+            task_output.exit_code = -1;
+            task_output.stderr = req.error.into_bytes();
+        }
         let success = task_output.exit_code == 0;
 
         tracing::debug!(

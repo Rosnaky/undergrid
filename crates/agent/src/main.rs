@@ -100,7 +100,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let disc_state = Arc::clone(&state);
     let disc_pool = Arc::clone(&client_pool);
 
-    let mut raft_interval = tokio::time::interval(std::time::Duration::from_millis(10));
+    // Run raft separately so that dispatches do not block it
+    let raft_state = Arc::clone(&state);
+    let raft_pool = Arc::clone(&client_pool);
+    let mut raft_handle = tokio::spawn(async move {
+        let mut raft_interval = tokio::time::interval(std::time::Duration::from_millis(10));
+        loop {
+            raft_interval.tick().await;
+            handle_raft_tick(&raft_state, &raft_pool).await;
+        }
+    });
 
     let mut monitor_interval = tokio::time::interval(std::time::Duration::from_secs(5));
 
@@ -146,8 +155,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            _ = raft_interval.tick() => {
-                handle_raft_tick(&state, &client_pool).await;
+            _ = &mut raft_handle => {
+                tracing::error!("Raft loop stopped");
+                break;
             }
             _ = signal::ctrl_c() => {
                 tracing::info!("Received shutdown signal");
