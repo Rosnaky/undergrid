@@ -205,8 +205,7 @@ impl RaftNode {
         }
 
         if candidate_term > self.term {
-            self.step_down_to_follower();
-            self.term = candidate_term;
+            self.step_down_to_follower(candidate_term);
             self.leader_id = None;
         }
 
@@ -241,9 +240,7 @@ impl RaftNode {
         }
 
         if term > self.term {
-            self.term = term;
-            self.role = Role::Follower;
-            self.voted_for = None;
+            self.step_down_to_follower(term);
             self.votes_received.clear();
             return vec![];
         }
@@ -283,8 +280,7 @@ impl RaftNode {
             };
         }
 
-        self.step_down_to_follower();
-        self.term = term;
+        self.step_down_to_follower(term);
         self.leader_id = Some(leader_id.clone());
 
         RaftMessage::AppendEntriesResponse {
@@ -299,8 +295,7 @@ impl RaftNode {
         self.update_last_seen(node_id);
         let _ = success;
         if term > self.term {
-            self.term = term;
-            self.step_down_to_follower();
+            self.step_down_to_follower(term);
         }
     }
 
@@ -330,9 +325,13 @@ impl RaftNode {
 
     // Private functions
 
-    fn step_down_to_follower(&mut self) {
+    fn step_down_to_follower(&mut self, term: u64) {
         self.role = Role::Follower;
-        self.voted_for = None;
+        // One vote per term
+        if term > self.term {
+            self.term = term;
+            self.voted_for = None;
+        }
         self.last_heartbeat = Instant::now();
         self.reset_election_timeout();
     }

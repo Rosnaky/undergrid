@@ -12,6 +12,15 @@ use crate::{
     task::{TaskKind, TaskOutput, TaskSpec},
 };
 
+/// stdout and stderr must fit in one gRPC message (4 MiB)
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Keep the end of the output
+fn tail(mut output: Vec<u8>) -> Vec<u8> {
+    output.drain(..output.len().saturating_sub(MAX_OUTPUT_BYTES));
+    output
+}
+
 pub struct Executor;
 
 impl Default for Executor {
@@ -82,8 +91,8 @@ impl Executor {
                         let output =
                             result.map_err(|e| ExecutorError::ExecutionFailed(e.to_string()))?;
                         Ok(TaskOutput {
-                            stdout: output.stdout,
-                            stderr: output.stderr,
+                            stdout: tail(output.stdout),
+                            stderr: tail(output.stderr),
                             exit_code: output.status.code().unwrap_or(-1),
                         })
                     }
@@ -133,5 +142,20 @@ impl Executor {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_keeps_the_end_of_long_output() {
+        let mut long = vec![b'x'; MAX_OUTPUT_BYTES];
+        long.extend_from_slice(b"end");
+        let kept = tail(long);
+        assert_eq!(kept.len(), MAX_OUTPUT_BYTES);
+        assert!(kept.ends_with(b"end"));
+        assert_eq!(tail(b"short".to_vec()), b"short");
     }
 }

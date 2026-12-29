@@ -150,7 +150,6 @@ async fn set_fake_resources(state: &Arc<RwLock<NodeState>>) {
         cpu: CpuInfo {
             cpu_cores: 4,
             cpu_usage_pct: 10.0,
-            cpu_freq_mhz: 1.0,
         },
         memory: MemoryInfo {
             memory_total_bytes: 8_000_000,
@@ -2186,4 +2185,49 @@ async fn multiple_jobs_scheduled_independently() {
     shutdown_node(n1);
     shutdown_node(n2);
     shutdown_node(n3);
+}
+
+#[tokio::test]
+async fn failed_dispatch_puts_task_back_to_pending() {
+    // The node leads but nothing listens on its port, so the dispatch must fail
+    let state = Arc::new(RwLock::new(NodeState::new(
+        "A".to_string(),
+        "test-host".to_string(),
+        "127.0.0.1".to_string(),
+        allocate_port(),
+        Orchestrator::new(DrfScheduler),
+    )));
+    set_fake_resources(&state).await;
+    {
+        let mut s = state.write().await;
+        s.raft.role = raft::Role::Leader;
+        submit_tasks_to_orchestrator(&mut s, "job-1", vec![make_proto_task("a", vec![])]);
+    }
+
+    agent::node::runner::handle_orchestrator_tick(&state, &ClientPool::new()).await;
+
+    let s = state.read().await;
+    assert!(matches!(
+        s.orchestrator.jobs["job-1"].spec.tasks["a"].state,
+        runtime::task::TaskState::Pending
+    ));
+}
+
+#[tokio::test]
+async fn silent_peer_does_not_stall_the_raft_tick() {
+    // Accepts connections but never answers, like a sleeping machine
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let n = start_node("A", allocate_port()).await;
+    {
+        let mut s = n.state.write().await;
+        s.raft.add_peer(make_peer("silent", port));
+        s.raft.role = raft::Role::Leader;
+    }
+
+    let start = Instant::now();
+    agent::node::runner::handle_raft_tick(&n.state, &ClientPool::new()).await;
+    assert!(start.elapsed() < Duration::from_millis(150));
+
+    shutdown_node(n);
 }

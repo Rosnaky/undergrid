@@ -169,11 +169,22 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
 
 pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
     let to_dispatch: Vec<(String, TaskSpec, String)> = {
-        let s = state.read().await;
+        {
+            let mut guard = state.write().await;
+            let s = &mut *guard;
 
-        if !matches!(s.raft.role, raft::Role::Leader) {
-            return;
+            if !matches!(s.raft.role, raft::Role::Leader) {
+                return;
+            }
+
+            // Remove nodes that left
+            let raft = &s.raft;
+            let is_alive = |id: &str| id == raft.node_id || raft.is_peer_by_node_id(id);
+            s.peer_resources.retain(|id, _| is_alive(id));
+            s.orchestrator.requeue_lost_tasks(is_alive);
         }
+
+        let s = state.read().await;
 
         let job_count = s.orchestrator.jobs.len();
         tracing::debug!(
@@ -243,13 +254,23 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
                 s.raft.get_peer_addr(&node_id)
             }
         };
-        if let Some(addr) = addr {
-            match dispatch_task(pool, &addr, job_id, spec).await {
-                Ok(_) => tracing::info!("Task dispatched successfully"),
-                Err(e) => tracing::error!("Dispath failed: {}", e),
+        let task_id = spec.id.clone();
+        let error = match addr {
+            Some(addr) => match dispatch_task(pool, &addr, job_id.clone(), spec).await {
+                Ok(resp) if resp.accepted => None,
+                Ok(resp) => Some(resp.error),
+                Err(e) => Some(e.to_string()),
+            },
+            None => Some(format!("No address for node {}", node_id)),
+        };
+
+        match error {
+            None => tracing::info!("Task dispatched successfully"),
+            Some(e) => {
+                tracing::error!(task_id = %task_id, "Dispatch failed, requeueing: {}", e);
+                let mut s = state.write().await;
+                s.orchestrator.requeue_task(&job_id, &task_id);
             }
-        } else {
-            tracing::error!("No address for node {}", node_id);
         }
     }
 }

@@ -1210,3 +1210,15 @@ fn peer_addr_format() {
     let p = peer("B", "192.168.1.100", 7071);
     assert_eq!(p.addr(), "http://192.168.1.100:7071");
 }
+
+#[test]
+fn heartbeat_in_same_term_does_not_give_the_vote_back() {
+    let (_, mut b, _) = three_nodes();
+    b.handle_vote_request("A".to_string(), 1);
+    b.handle_append_entries_request("A".to_string(), 1);
+    let resp = b.handle_vote_request("C".to_string(), 1);
+    assert!(matches!(
+        resp,
+        RaftMessage::VoteResponse { granted: false, .. }
+    ));
+}

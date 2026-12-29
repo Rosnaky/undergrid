@@ -1,9 +1,6 @@
 pub mod orchestrator_error;
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Instant};
 
 use runtime::{
     job::{Job, JobId, JobSpec, JobState},
@@ -32,6 +29,15 @@ impl Orchestrator {
             .map_err(|e| OrchestratorError::ValidationError(e.to_string()))?;
 
         let job_id = job_spec.id.clone();
+        if let Some(job) = self.jobs.get(&job_id)
+            && matches!(job.state, JobState::Pending | JobState::Running { .. })
+        {
+            return Err(OrchestratorError::ValidationError(format!(
+                "Job {} has not finished yet",
+                job_id
+            )));
+        }
+
         self.jobs.insert(
             job_id,
             Job {
@@ -40,29 +46,6 @@ impl Orchestrator {
             },
         );
         Ok(())
-    }
-
-    pub fn get_ready_tasks(&self, job_id: &JobId) -> Vec<TaskId> {
-        let job = match self.jobs.get(job_id) {
-            Some(j) => j,
-            None => return vec![],
-        };
-
-        job.spec
-            .tasks
-            .iter()
-            .filter(|(_, task)| {
-                matches!(task.state, TaskState::Pending)
-                    && task.spec.depends_on.iter().all(|dep| {
-                        job.spec
-                            .tasks
-                            .get(dep)
-                            .map(|t| matches!(t.state, TaskState::Completed { .. }))
-                            .unwrap_or(false)
-                    })
-            })
-            .map(|(id, _)| id.clone())
-            .collect()
     }
 
     pub fn schedule_ready_tasks(
@@ -134,16 +117,21 @@ impl Orchestrator {
         };
 
         if let Some(task) = job.spec.tasks.get_mut(task_id) {
-            let duration = match &task.state {
-                TaskState::Running { started_at, .. } => started_at.elapsed(),
-                _ => Duration::from_secs(0),
+            // Only the first result counts
+            let TaskState::Running { started_at, .. } = &task.state else {
+                return Ok(());
             };
+            let duration = started_at.elapsed();
 
             task.state = if success {
                 TaskState::Completed { output, duration }
             } else {
                 TaskState::Failed {
-                    error: "Task failed".to_string(),
+                    error: format!(
+                        "exit code {}: {}",
+                        output.exit_code,
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ),
                     duration,
                 }
             }
@@ -152,53 +140,84 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Set a task that failed to dispatch back to pending
+    pub fn requeue_task(&mut self, job_id: &str, task_id: &str) {
+        if let Some(task) = self
+            .jobs
+            .get_mut(job_id)
+            .and_then(|job| job.spec.tasks.get_mut(task_id))
+            && matches!(task.state, TaskState::Running { .. })
+        {
+            task.state = TaskState::Pending;
+        }
+    }
+
+    /// Requeue tasks of nodes that left. A task may run more than once
+    pub fn requeue_lost_tasks(&mut self, is_alive: impl Fn(&str) -> bool) {
+        for task in self
+            .jobs
+            .values_mut()
+            .flat_map(|j| j.spec.tasks.values_mut())
+        {
+            if let TaskState::Running { node_id, .. } = &task.state
+                && !is_alive(node_id)
+            {
+                tracing::warn!(task_id = %task.spec.id, node = %node_id, "Node lost, requeueing task");
+                task.state = TaskState::Pending;
+            }
+        }
+    }
+
     /*
     @return bool: true if the job is marked as fully completed
     */
     pub fn complete_job(&mut self, job_id: &JobId) -> bool {
-        if !self.is_job_complete(job_id) {
-            return false;
-        }
-
         let job = match self.jobs.get_mut(job_id) {
             Some(job) => job,
             None => return false,
         };
+
+        // Tasks blocked by a failed dependency never run
+        let running = job
+            .spec
+            .tasks
+            .values()
+            .any(|task| matches!(task.state, TaskState::Running { .. }));
+        if running || !job.get_ready_tasks().is_empty() {
+            return false;
+        }
 
         let started_at = match &job.state {
             JobState::Running { started_at } => *started_at,
             _ => return false,
         };
 
-        let tasks_failed = job
+        let failures: Vec<String> = job
             .spec
             .tasks
-            .values()
-            .any(|task| matches!(task.state, TaskState::Failed { .. }));
+            .iter()
+            .filter_map(|(id, task)| match &task.state {
+                TaskState::Failed { error, .. } => Some(format!(
+                    "{}: {}",
+                    id,
+                    error.chars().take(500).collect::<String>()
+                )),
+                _ => None,
+            })
+            .collect();
 
         let duration = started_at.elapsed();
 
-        job.state = if tasks_failed {
+        job.state = if failures.is_empty() {
+            JobState::Completed { duration }
+        } else {
             JobState::Failed {
-                error: "One or more tasks failed".to_string(),
+                error: failures.join("; "),
                 duration,
             }
-        } else {
-            JobState::Completed { duration }
         };
 
         true
-    }
-
-    pub fn is_job_complete(&self, job_id: &str) -> bool {
-        self.jobs.get(job_id).is_some_and(|job| {
-            job.spec.tasks.values().all(|t| {
-                matches!(
-                    t.state,
-                    TaskState::Completed { .. } | TaskState::Failed { .. }
-                )
-            })
-        })
     }
 
     pub fn get_job_status(&self, job_id: &str) -> Option<JobState> {

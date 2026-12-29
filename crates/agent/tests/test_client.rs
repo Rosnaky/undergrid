@@ -688,3 +688,75 @@ async fn get_job_status_returns_failed_with_error() {
     assert_eq!(resp.elapsed_ms, 3000);
     assert_eq!(resp.error, "out of memory");
 }
+
+#[tokio::test]
+async fn task_that_never_ran_fails_the_job() {
+    let state = test_state("leader-1");
+    let service = NodeAgentService::new(state.clone());
+    {
+        let mut s = state.write().await;
+        s.raft.role = raft::Role::Leader;
+    }
+    service
+        .submit_job(Request::new(SubmitJobRequest {
+            job_id: "job-1".to_string(),
+            tasks: vec![make_proto_task("a", vec![])],
+        }))
+        .await
+        .unwrap();
+    state.write().await.orchestrator.schedule_ready_tasks(
+        "job-1",
+        &[scheduler::NodeResources {
+            node_id: "leader-1".to_string(),
+            available_cpu: 4.0,
+            available_memory_bytes: 4096,
+            available_disk_bytes: 100_000,
+            available_gpu: 0,
+        }],
+    );
+
+    service
+        .report_task_result(Request::new(ReportTaskResultRequest {
+            node_id: "leader-1".to_string(),
+            job_id: "job-1".to_string(),
+            task_id: "a".to_string(),
+            output: Some(TaskOutput::default()),
+            executed: false,
+            error: "image not found".to_string(),
+        }))
+        .await
+        .unwrap();
+
+    match state.read().await.orchestrator.get_job_status("job-1") {
+        Some(runtime::job::JobState::Failed { error, .. }) => {
+            assert!(error.contains("image not found"))
+        }
+        _ => panic!("job should be failed"),
+    }
+}
+
+#[tokio::test]
+async fn task_without_kind_is_rejected() {
+    let state = test_state("leader-1");
+    let service = NodeAgentService::new(state.clone());
+    let bad = TaskSpec {
+        kind: None,
+        ..make_proto_task("a", vec![])
+    };
+
+    let submit = service
+        .submit_job(Request::new(SubmitJobRequest {
+            job_id: "job-1".to_string(),
+            tasks: vec![bad.clone()],
+        }))
+        .await;
+    assert_eq!(submit.unwrap_err().code(), tonic::Code::InvalidArgument);
+
+    let dispatch = service
+        .dispatch_task(Request::new(DispatchTaskRequest {
+            job_id: "job-1".to_string(),
+            task_spec: Some(bad),
+        }))
+        .await;
+    assert_eq!(dispatch.unwrap_err().code(), tonic::Code::InvalidArgument);
+}
