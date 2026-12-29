@@ -27,6 +27,8 @@ pub struct Orchestrator {
     pub jobs: HashMap<JobId, Job>,
     /// Oldest first
     finished: VecDeque<JobId>,
+    /// Why the ready tasks of a job are not running
+    waiting: HashMap<JobId, String>,
     scheduler: Box<dyn Scheduler + Send + Sync>,
 }
 
@@ -35,6 +37,7 @@ impl Orchestrator {
         Self {
             jobs: HashMap::new(),
             finished: VecDeque::new(),
+            waiting: HashMap::new(),
             scheduler: Box::new(scheduler),
         }
     }
@@ -43,6 +46,24 @@ impl Orchestrator {
         job_spec
             .validate()
             .map_err(|e| OrchestratorError::ValidationError(e.to_string()))?;
+
+        for task in job_spec.tasks.values() {
+            let resources = &task.spec.resources;
+            let error = if resources.gpu {
+                "GPUs are not supported yet"
+            } else if resources.cpu_cores.is_nan()
+                || resources.cpu_cores <= 0.0
+                || resources.memory_bytes == 0
+            {
+                "cpu_cores and memory_bytes must be above 0"
+            } else {
+                continue;
+            };
+            return Err(OrchestratorError::ValidationError(format!(
+                "Task {}: {}",
+                task.spec.id, error
+            )));
+        }
 
         let job_id = job_spec.id.clone();
         if let Some(job) = self.jobs.get(&job_id)
@@ -77,6 +98,7 @@ impl Orchestrator {
 
         let ready_ids = job.get_ready_tasks();
         if ready_ids.is_empty() {
+            self.waiting.remove(job_id);
             return vec![];
         }
 
@@ -85,10 +107,23 @@ impl Orchestrator {
             .filter_map(|id| job.spec.tasks.get(*id).map(|t| &t.spec))
             .collect();
 
-        let (assignments, _errors) = self
+        let (assignments, errors) = self
             .scheduler
             .schedule(&ready_task_specs, nodes)
             .unwrap_or_default();
+
+        if errors.is_empty() {
+            self.waiting.remove(job_id);
+        } else {
+            let mut reasons: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+            reasons.sort();
+            let reason = reasons.join("; ");
+            // Runs every tick, only log changes
+            if self.waiting.get(job_id) != Some(&reason) {
+                tracing::warn!(job_id, "Tasks are waiting: {}", reason);
+                self.waiting.insert(job_id.to_string(), reason);
+            }
+        }
 
         if assignments.is_empty() {
             return vec![];
@@ -181,6 +216,7 @@ impl Orchestrator {
             })
             .map(|j| j.spec.id.clone())
             .collect();
+        self.waiting.clear();
         self.jobs = jobs.into_iter().map(|j| (j.spec.id.clone(), j)).collect();
     }
 
@@ -290,6 +326,7 @@ impl Orchestrator {
             }
         };
 
+        self.waiting.remove(job_id);
         self.finished.push_back(job_id.clone());
         if self.finished.len() > MAX_FINISHED_JOBS
             && let Some(oldest) = self.finished.pop_front()
@@ -298,6 +335,10 @@ impl Orchestrator {
         }
 
         true
+    }
+
+    pub fn get_waiting_reason(&self, job_id: &str) -> Option<&String> {
+        self.waiting.get(job_id)
     }
 
     pub fn get_job_status(&self, job_id: &str) -> Option<JobState> {

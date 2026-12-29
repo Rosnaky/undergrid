@@ -195,3 +195,33 @@ async fn execute_false_returns_nonzero() {
     let result = executor.execute(&spec).await.unwrap();
     assert_ne!(result.exit_code, 0);
 }
+
+#[tokio::test]
+async fn service_uses_restart_policy_port_and_memory() {
+    let mut spec = make_batch_spec("service-test", "alpine:latest", vec!["sleep", "60"], 0);
+    spec.kind = TaskKind::Service {
+        restart_policy: RestartPolicy::Retries { max_retries: 3 },
+        port: vec![PortMapping {
+            container_port: 18999,
+            protocol: Protocol::UDP,
+        }],
+    };
+    let output = Executor::new().execute(&spec).await.unwrap();
+    let name = String::from_utf8(output.stdout).unwrap();
+
+    let inspect = std::process::Command::new("docker")
+        .args(["inspect", "-f"])
+        .arg("{{.HostConfig.RestartPolicy}} {{.HostConfig.PortBindings}} {{.HostConfig.Memory}}")
+        .arg(&name)
+        .output()
+        .unwrap();
+    std::process::Command::new("docker")
+        .args(["rm", "-f", &name])
+        .output()
+        .unwrap();
+
+    let inspect = String::from_utf8(inspect.stdout).unwrap();
+    assert!(inspect.contains("on-failure 3"), "{inspect}");
+    assert!(inspect.contains("18999/udp"), "{inspect}");
+    assert!(inspect.contains("67108864"), "{inspect}");
+}

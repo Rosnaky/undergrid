@@ -20,7 +20,6 @@ impl TryFrom<RestartConfig> for RestartPolicy {
             ProtoRestartPolicy::Always => Ok(RestartPolicy::Always),
             ProtoRestartPolicy::Retries => Ok(RestartPolicy::Retries {
                 max_retries: config.max_retries,
-                retry_delay_s: config.retry_delay_s,
             }),
             ProtoRestartPolicy::None => Ok(RestartPolicy::None),
         }
@@ -33,20 +32,14 @@ impl From<RestartPolicy> for RestartConfig {
             RestartPolicy::Always => RestartConfig {
                 policy: ProtoRestartPolicy::Always as i32,
                 max_retries: 0,
-                retry_delay_s: 0,
             },
-            RestartPolicy::Retries {
-                max_retries,
-                retry_delay_s,
-            } => RestartConfig {
+            RestartPolicy::Retries { max_retries } => RestartConfig {
                 policy: ProtoRestartPolicy::Retries as i32,
                 max_retries,
-                retry_delay_s,
             },
             RestartPolicy::None => RestartConfig {
                 policy: ProtoRestartPolicy::None as i32,
                 max_retries: 0,
-                retry_delay_s: 0,
             },
         }
     }
@@ -63,11 +56,6 @@ impl TryFrom<ProtoTaskSpec> for RuntimeTaskSpec {
             Some(task_spec::Kind::Service(s)) => {
                 let restart_config = s.restart_config.ok_or("Missing restart config")?;
                 TaskKind::Service {
-                    health_check: if s.health_check.is_empty() {
-                        None
-                    } else {
-                        Some(s.health_check)
-                    },
                     restart_policy: RestartPolicy::try_from(restart_config)?,
                     port: s
                         .ports
@@ -109,11 +97,9 @@ impl From<RuntimeTaskSpec> for ProtoTaskSpec {
                 timeout_s: timeout_s.as_secs(),
             }),
             TaskKind::Service {
-                health_check,
                 restart_policy,
                 port,
             } => task_spec::Kind::Service(Service {
-                health_check: health_check.unwrap_or_default(),
                 restart_config: Some(RestartConfig::from(restart_policy)),
                 ports: port
                     .into_iter()

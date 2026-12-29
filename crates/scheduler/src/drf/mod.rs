@@ -89,7 +89,7 @@ impl DrfScheduler {
         task: &TaskSpec,
         nodes: &[NodeResources],
     ) -> Result<Assignment, SchedulerError> {
-        let mut remaining_resources = 1.0;
+        let mut remaining_resources = f64::INFINITY;
         let mut node_id: Option<String> = None;
 
         for node in nodes {

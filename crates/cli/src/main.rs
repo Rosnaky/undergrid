@@ -106,6 +106,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
+                if status != ProtoJobStatus::Failed && !response.error.is_empty() {
+                    println!("Waiting: {}", response.error);
+                }
             } else {
                 println!("Job '{}' not found", job_id);
             }
