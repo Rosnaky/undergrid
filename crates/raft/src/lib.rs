@@ -37,6 +37,13 @@ impl Peer {
     }
 }
 
+/// Fields are compared in this order
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DataVersion {
+    pub term: u64,
+    pub index: u64,
+}
+
 pub struct RaftNode {
     // Persists
     pub term: u64,
@@ -48,8 +55,8 @@ pub struct RaftNode {
     pub peers: Vec<Peer>,
     pub leader_id: Option<String>,
 
-    /// (term, index) of the latest replicated data
-    pub data_version: (u64, u64),
+    /// Version of the latest replicated data
+    pub data_version: DataVersion,
 
     // Election
     pub election_timeout_ms: u64,
@@ -103,7 +110,7 @@ impl RaftNode {
             node_id,
             peers,
             leader_id: None,
-            data_version: (0, 0),
+            data_version: DataVersion::default(),
             election_timeout_ms: rng.random_range(ELECTION_TIMEOUT_MS),
             last_heartbeat: Instant::now(),
             votes_received: HashSet::new(),
@@ -199,7 +206,7 @@ impl RaftNode {
         &mut self,
         candidate_id: String,
         candidate_term: u64,
-        candidate_version: (u64, u64),
+        candidate_version: DataVersion,
     ) -> RaftMessage {
         self.update_last_seen(candidate_id.clone());
 
@@ -329,7 +336,10 @@ impl RaftNode {
     }
 
     pub fn bump_data_version(&mut self) {
-        self.data_version = (self.term, self.data_version.1 + 1);
+        self.data_version = DataVersion {
+            term: self.term,
+            index: self.data_version.index + 1,
+        };
     }
 
     /// Returns true if the leader lost the majority and stepped down
@@ -363,7 +373,7 @@ impl RaftNode {
             peer.last_seen = now;
         }
         // Override data from older leaders
-        if self.data_version.1 > 0 {
+        if self.data_version.index > 0 {
             self.bump_data_version();
         }
     }

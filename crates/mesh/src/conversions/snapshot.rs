@@ -8,15 +8,21 @@ use runtime::{
     task::{Task, TaskOutput, TaskState},
 };
 
-impl From<(u64, u64)> for DataVersion {
-    fn from((term, index): (u64, u64)) -> Self {
-        DataVersion { term, index }
+impl From<raft::DataVersion> for DataVersion {
+    fn from(v: raft::DataVersion) -> Self {
+        DataVersion {
+            term: v.term,
+            index: v.index,
+        }
     }
 }
 
-impl From<DataVersion> for (u64, u64) {
+impl From<DataVersion> for raft::DataVersion {
     fn from(v: DataVersion) -> Self {
-        (v.term, v.index)
+        raft::DataVersion {
+            term: v.term,
+            index: v.index,
+        }
     }
 }
 

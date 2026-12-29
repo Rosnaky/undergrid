@@ -2258,11 +2258,11 @@ async fn leader_that_steps_down_mid_tick_sends_no_heartbeats() {
         agent::node::runner::handle_raft_tick(&state, &ClientPool::new()).await;
     });
     sleep(Duration::from_millis(30)).await;
-    a.state
-        .write()
-        .await
-        .raft
-        .handle_vote_request("C".to_string(), 5, (0, 0));
+    a.state.write().await.raft.handle_vote_request(
+        "C".to_string(),
+        5,
+        raft::DataVersion::default(),
+    );
     tick.await.unwrap();
 
     assert_eq!(b.state.read().await.raft.leader_id, None);

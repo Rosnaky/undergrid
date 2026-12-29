@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use raft::RaftNode;
+use raft::{DataVersion, RaftNode};
 use scheduler::NodeResources;
 use tokio::time::Instant;
 
@@ -14,8 +14,8 @@ pub struct NodeState {
     pub last_snapshot: Option<SystemSnapshot>,
     pub peer_resources: HashMap<String, SystemSnapshot>, // node_id -> latest snapshot
     pub running_tasks: Vec<String>,
-    pub replicated: HashMap<String, (u64, u64)>, // node_id -> version of its jobs
-    pub replicating: HashSet<String>,            // node_ids being updated
+    pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
+    pub replicating: HashSet<String>,             // node_ids being updated
     pub cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
@@ -50,7 +50,7 @@ impl NodeState {
     }
 
     /// True if a majority has this version of the jobs
-    pub fn is_committed(&self, version: (u64, u64)) -> bool {
+    pub fn is_committed(&self, version: DataVersion) -> bool {
         let holders = self
             .raft
             .peers

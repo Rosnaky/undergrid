@@ -171,7 +171,7 @@ async fn send_jobs_to_followers(state: &Arc<RwLock<NodeState>>, pool: &ClientPoo
     let mut guard = state.write().await;
     let s = &mut *guard;
     let version = s.raft.data_version;
-    if !matches!(s.raft.role, Role::Leader) || version.1 == 0 {
+    if !matches!(s.raft.role, Role::Leader) || version.index == 0 {
         return;
     }
 

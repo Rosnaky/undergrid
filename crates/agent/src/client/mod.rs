@@ -95,7 +95,7 @@ pub async fn send_vote_request(
     addr: &str,
     candidate_id: String,
     term: u64,
-    data_version: (u64, u64),
+    data_version: raft::DataVersion,
 ) -> Result<VoteResponse, ClientError> {
     let mut client = pool.get(addr).await?;
 
