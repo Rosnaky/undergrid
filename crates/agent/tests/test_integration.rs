@@ -21,6 +21,10 @@ use mesh::undergrid::node_agent_server::NodeAgentServer;
 
 static PORT_COUNTER: AtomicU16 = AtomicU16::new(19000);
 
+fn test_token() -> mesh::auth::Token {
+    mesh::auth::Token::new(&"t".repeat(32)).unwrap()
+}
+
 fn allocate_ports(count: u16) -> Vec<u16> {
     let start = PORT_COUNTER.fetch_add(count, Ordering::SeqCst);
     if start.checked_add(count).is_none() || start + count > 65000 {
@@ -188,7 +192,7 @@ async fn start_node(id: &str, port: u16) -> TestNode {
         Orchestrator::new(DrfScheduler),
     )));
 
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
     let addr = format!("127.0.0.1:{}", port).parse().unwrap();
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -320,7 +324,7 @@ async fn get_peers(state: &Arc<RwLock<NodeState>>) -> Vec<Peer> {
 async fn single_node_elects_itself() {
     let port = allocate_port();
     let n = start_node("solo", port).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     run_raft_ticks(&[&n.state], &pool, Duration::from_millis(1500)).await;
 
@@ -334,7 +338,7 @@ async fn single_node_elects_itself() {
 async fn single_node_stays_leader_over_time() {
     let port = allocate_port();
     let n = start_node("solo", port).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     run_raft_ticks(&[&n.state], &pool, Duration::from_secs(3)).await;
 
@@ -354,7 +358,7 @@ async fn two_nodes_elect_one_leader() {
     let ports = allocate_ports(2);
     let n1 = start_node("A", ports[0]).await;
     let n2 = start_node("B", ports[1]).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     wire_peers(&[&n1, &n2]).await;
 
@@ -380,7 +384,7 @@ async fn two_node_leader_dies_survivor_cannot_elect() {
     let ports = allocate_ports(2);
     let n1 = start_node("A", ports[0]).await;
     let n2 = start_node("B", ports[1]).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     wire_peers(&[&n1, &n2]).await;
     run_raft_ticks(&[&n1.state, &n2.state], &pool, Duration::from_secs(2)).await;
@@ -426,7 +430,7 @@ async fn start_3_node_cluster() -> (TestNode, TestNode, TestNode, ClientPool) {
 
     wire_peers(&[&n1, &n2, &n3]).await;
 
-    (n1, n2, n3, ClientPool::new())
+    (n1, n2, n3, ClientPool::new(test_token()))
 }
 
 #[tokio::test]
@@ -617,7 +621,7 @@ async fn dead_node_rejoins_as_follower() {
     let ports = allocate_ports(3);
     let n1 = start_node("A", ports[0]).await;
     let n2 = start_node("B", ports[1]).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     wire_peers(&[&n1, &n2]).await;
     run_raft_ticks(&[&n1.state, &n2.state], &pool, Duration::from_secs(2)).await;
@@ -664,7 +668,7 @@ async fn all_nodes_shutdown_and_restart() {
     let n1 = start_node("A", ports_1[0]).await;
     let n2 = start_node("B", ports_1[1]).await;
     let n3 = start_node("C", ports_1[2]).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     wire_peers(&[&n1, &n2, &n3]).await;
     run_raft_ticks(
@@ -782,7 +786,7 @@ async fn five_nodes_elect_one_leader() {
     wire_peers(&refs).await;
 
     let state_refs: Vec<&Arc<RwLock<NodeState>>> = nodes.iter().map(|n| &n.state).collect();
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     run_raft_ticks(&state_refs, &pool, Duration::from_secs(3)).await;
 
@@ -810,7 +814,7 @@ async fn five_nodes_tolerate_two_failures() {
     let n3 = start_node("C", ports[2]).await;
     let n4 = start_node("D", ports[3]).await;
     let n5 = start_node("E", ports[4]).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     wire_peers(&[&n1, &n2, &n3, &n4, &n5]).await;
 
@@ -869,7 +873,7 @@ async fn killed_leader_rejoins_as_follower() {
     let n1 = start_node("A", ports[0]).await;
     let n2 = start_node("B", ports[1]).await;
     let n3 = start_node("C", ports[2]).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     wire_peers(&[&n1, &n2, &n3]).await;
     run_raft_ticks(
@@ -975,7 +979,7 @@ async fn killed_leader_rejoins_as_follower() {
 #[tokio::test]
 async fn nodes_join_one_at_a_time() {
     let ports = allocate_ports(4);
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     // Start with one node
     let n1 = start_node("A", ports[0]).await;
@@ -1177,7 +1181,7 @@ async fn offline_peer_rejoins_after_auto_removal() {
     let n1 = start_node("A", ports[0]).await;
     let n2 = start_node("B", ports[1]).await;
     let n3 = start_node("C", ports[2]).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     wire_peers(&[&n1, &n2, &n3]).await;
     run_raft_ticks(
@@ -1270,7 +1274,7 @@ async fn leader_handles_multiple_peers_going_offline() {
     let n3 = start_node("C", ports[2]).await;
     let n4 = start_node("D", ports[3]).await;
     let n5 = start_node("E", ports[4]).await;
-    let pool = ClientPool::new();
+    let pool = ClientPool::new(test_token());
 
     wire_peers(&[&n1, &n2, &n3, &n4, &n5]).await;
     run_raft_ticks(
@@ -2204,7 +2208,7 @@ async fn failed_dispatch_puts_task_back_to_pending() {
         submit_tasks_to_orchestrator(&mut s, "job-1", vec![make_proto_task("a", vec![])]);
     }
 
-    agent::node::runner::handle_orchestrator_tick(&state, &ClientPool::new()).await;
+    agent::node::runner::handle_orchestrator_tick(&state, &ClientPool::new(test_token())).await;
 
     let s = state.read().await;
     assert!(matches!(
@@ -2226,7 +2230,7 @@ async fn silent_peer_does_not_stall_the_raft_tick() {
     }
 
     let start = Instant::now();
-    agent::node::runner::handle_raft_tick(&n.state, &ClientPool::new()).await;
+    agent::node::runner::handle_raft_tick(&n.state, &ClientPool::new(test_token())).await;
     assert!(start.elapsed() < Duration::from_millis(400));
 
     shutdown_node(n);
@@ -2255,7 +2259,7 @@ async fn leader_that_steps_down_mid_tick_sends_no_heartbeats() {
 
     let state = a.state.clone();
     let tick = tokio::spawn(async move {
-        agent::node::runner::handle_raft_tick(&state, &ClientPool::new()).await;
+        agent::node::runner::handle_raft_tick(&state, &ClientPool::new(test_token())).await;
     });
     sleep(Duration::from_millis(30)).await;
     a.state.write().await.raft.handle_vote_request(
@@ -2294,7 +2298,7 @@ async fn sleeping_minority_does_not_prevent_a_stable_leader() {
     for node in &nodes {
         let state = node.state.clone();
         ticks.spawn(async move {
-            let pool = ClientPool::new();
+            let pool = ClientPool::new(test_token());
             run_raft_ticks(&[&state], &pool, Duration::from_secs(60)).await;
         });
     }
@@ -2324,7 +2328,13 @@ async fn submit_is_rejected_when_leadership_is_lost_midway() {
     let addr = format!("http://127.0.0.1:{}", n.port);
     let submit = tokio::spawn(async move {
         let task = runtime::task::TaskSpec::try_from(make_proto_task("a", vec![])).unwrap();
-        agent::client::submit_job(&ClientPool::new(), &addr, "job-1".to_string(), vec![task]).await
+        agent::client::submit_job(
+            &ClientPool::new(test_token()),
+            &addr,
+            "job-1".to_string(),
+            vec![task],
+        )
+        .await
     });
     sleep(Duration::from_millis(200)).await;
     let state = n.state.clone();
@@ -2410,7 +2420,7 @@ async fn running_tasks_of_all_jobs_count_against_a_node() {
             submit_tasks_to_orchestrator(&mut s, job, vec![task]);
         }
     }
-    agent::node::runner::handle_orchestrator_tick(&n.state, &ClientPool::new()).await;
+    agent::node::runner::handle_orchestrator_tick(&n.state, &ClientPool::new(test_token())).await;
 
     let s = n.state.read().await;
     let running = s
@@ -2443,7 +2453,8 @@ async fn failed_dispatch_after_stepping_down_keeps_the_job_version() {
 
     let tick_state = state.clone();
     let tick = tokio::spawn(async move {
-        agent::node::runner::handle_orchestrator_tick(&tick_state, &ClientPool::new()).await;
+        agent::node::runner::handle_orchestrator_tick(&tick_state, &ClientPool::new(test_token()))
+            .await;
     });
     sleep(Duration::from_millis(100)).await;
     let version = {
@@ -2455,4 +2466,42 @@ async fn failed_dispatch_after_stepping_down_keeps_the_job_version() {
     tick.await.unwrap();
 
     assert_eq!(state.read().await.raft.data_version, version);
+}
+
+#[tokio::test]
+async fn requests_without_the_token_are_rejected() {
+    use mesh::auth::{CheckToken, Token};
+    use tonic::service::interceptor::InterceptedService;
+
+    let port = allocate_port();
+    let state = Arc::new(RwLock::new(NodeState::new(
+        "A".to_string(),
+        "test-host".to_string(),
+        "127.0.0.1".to_string(),
+        port,
+        Orchestrator::new(DrfScheduler),
+    )));
+    let pool = ClientPool::new(test_token());
+    let service = NodeAgentServer::new(NodeAgentService::new(state, pool.clone()));
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(InterceptedService::new(service, CheckToken(test_token())))
+            .serve(format!("127.0.0.1:{}", port).parse().unwrap()),
+    );
+    sleep(Duration::from_millis(200)).await;
+
+    let addr = format!("http://127.0.0.1:{}", port);
+    let other = ClientPool::new(Token::new(&"x".repeat(32)).unwrap());
+    let job = "job-1".to_string();
+    assert!(
+        agent::client::get_job_status(&other, &addr, job.clone())
+            .await
+            .is_err()
+    );
+
+    // Reaches the service, which has no leader yet
+    let error = agent::client::get_job_status(&pool, &addr, job)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("No leader available"));
 }

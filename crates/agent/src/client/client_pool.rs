@@ -1,30 +1,34 @@
-use mesh::undergrid::node_agent_client::NodeAgentClient;
+use mesh::{
+    auth::{AddToken, Token},
+    undergrid::node_agent_client::NodeAgentClient,
+};
 use tokio::sync::RwLock;
-use tonic::transport::{Channel, Endpoint};
+use tonic::{
+    service::interceptor::InterceptedService,
+    transport::{Channel, Endpoint},
+};
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::client::client_error::ClientError;
 
+type Client = NodeAgentClient<InterceptedService<Channel, AddToken>>;
+
 #[derive(Clone)]
 pub struct ClientPool {
-    cache: Arc<RwLock<HashMap<String, NodeAgentClient<Channel>>>>,
-}
-
-impl Default for ClientPool {
-    fn default() -> Self {
-        Self::new()
-    }
+    token: Token,
+    cache: Arc<RwLock<HashMap<String, Client>>>,
 }
 
 impl ClientPool {
-    pub fn new() -> Self {
+    pub fn new(token: Token) -> Self {
         Self {
+            token,
             cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    pub async fn get(&self, addr: &str) -> Result<NodeAgentClient<Channel>, ClientError> {
+    pub async fn get(&self, addr: &str) -> Result<Client, ClientError> {
         {
             let cache = self.cache.read().await;
             if let Some(client) = cache.get(addr) {
@@ -38,7 +42,7 @@ impl ClientPool {
             .connect_timeout(Duration::from_secs(1))
             .timeout(Duration::from_secs(10))
             .connect_lazy();
-        let client = NodeAgentClient::new(channel);
+        let client = NodeAgentClient::with_interceptor(channel, AddToken(self.token.clone()));
 
         let mut cache = self.cache.write().await;
         cache.insert(addr.to_string(), client.clone());

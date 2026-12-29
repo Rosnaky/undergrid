@@ -1,10 +1,14 @@
 mod job;
 
 use clap::{Parser, Subcommand};
-use mesh::undergrid::{
-    GetJobStatusRequest, JobStatus as ProtoJobStatus, SubmitJobRequest, TaskSpec,
-    node_agent_client::NodeAgentClient,
+use mesh::{
+    auth::{AddToken, Token},
+    undergrid::{
+        GetJobStatusRequest, JobStatus as ProtoJobStatus, SubmitJobRequest, TaskSpec,
+        node_agent_client::NodeAgentClient,
+    },
 };
+use tonic::transport::Endpoint;
 
 #[derive(Subcommand)]
 enum Commands {
@@ -33,6 +37,8 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let token = AddToken(Token::load()?);
+    let endpoint = Endpoint::from_shared(cli.node)?;
 
     match cli.command {
         Commands::Submit { file } => {
@@ -53,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tasks.len()
             );
 
-            let mut client = NodeAgentClient::connect(cli.node).await?;
+            let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);
             let response = client
                 .submit_job(SubmitJobRequest {
                     job_id: job_file.job.id.clone(),
@@ -70,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Status { job_id } => {
-            let mut client = NodeAgentClient::connect(cli.node).await?;
+            let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);
             let response = client
                 .get_job_status(GetJobStatusRequest {
                     job_id: job_id.clone(),

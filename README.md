@@ -11,6 +11,16 @@ protobuf-compiler
 tailscale (to connect more than one machine)
 ```
 
+## Cluster token
+All nodes and the CLI share one token, and requests without it are rejected. Create it once
+```
+mkdir -p ~/.undergrid
+(umask 077; openssl rand -hex 32 > ~/.undergrid/token)
+```
+Then copy `~/.undergrid/token` to every other machine. Anyone with the token can run containers on all nodes.
+
+The token is not encrypted by Undergrid itself. Tailscale encrypts all traffic, so only use `--bind` on networks you trust. Nodes send the token to every online machine of the tailnet while looking for agents, so do not use a tailnet with machines of people you do not trust.
+
 ## Running a node
 Clone the repository
 ```

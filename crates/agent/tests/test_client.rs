@@ -1,3 +1,4 @@
+use agent::client::client_pool::ClientPool;
 use agent::orchestrator::Orchestrator;
 use scheduler::drf::DrfScheduler;
 use std::collections::HashMap;
@@ -10,6 +11,10 @@ use agent::node::state::NodeState;
 use agent::server::node_agent::NodeAgentService;
 use mesh::undergrid::node_agent_server::NodeAgent;
 use mesh::undergrid::*;
+
+fn test_token() -> mesh::auth::Token {
+    mesh::auth::Token::new(&"t".repeat(32)).unwrap()
+}
 
 fn test_state(id: &str) -> Arc<RwLock<NodeState>> {
     Arc::new(RwLock::new(NodeState::new(
@@ -24,7 +29,7 @@ fn test_state(id: &str) -> Arc<RwLock<NodeState>> {
 #[tokio::test]
 async fn ping_returns_node_id() {
     let state = test_state("node-1");
-    let service = NodeAgentService::new(state);
+    let service = NodeAgentService::new(state, ClientPool::new(test_token()));
 
     let resp = service
         .ping(Request::new(PingRequest {
@@ -41,7 +46,7 @@ async fn ping_returns_node_id() {
 #[tokio::test]
 async fn register_adds_peer() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     let resp = service
         .register(Request::new(RegisterRequest {
@@ -66,7 +71,7 @@ async fn register_adds_peer() {
 #[tokio::test]
 async fn register_returns_peer_list() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     // Add first peer
     service
@@ -105,7 +110,7 @@ async fn register_returns_peer_list() {
 #[tokio::test]
 async fn register_rejects_missing_node_info() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state);
+    let service = NodeAgentService::new(state, ClientPool::new(test_token()));
 
     let result = service
         .register(Request::new(RegisterRequest { node_info: None }))
@@ -117,7 +122,7 @@ async fn register_rejects_missing_node_info() {
 #[tokio::test]
 async fn vote_grants_for_higher_term() {
     let state = test_state("node-1");
-    let service = NodeAgentService::new(state);
+    let service = NodeAgentService::new(state, ClientPool::new(test_token()));
 
     let resp = service
         .vote(Request::new(VoteRequest {
@@ -140,7 +145,7 @@ async fn vote_rejects_stale_term() {
         let mut s = state.write().await;
         s.raft.term = 5;
     }
-    let service = NodeAgentService::new(state);
+    let service = NodeAgentService::new(state, ClientPool::new(test_token()));
 
     let resp = service
         .vote(Request::new(VoteRequest {
@@ -159,7 +164,7 @@ async fn vote_rejects_stale_term() {
 #[tokio::test]
 async fn append_entries_accepted() {
     let state = test_state("node-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     let resp = service
         .append_entries(Request::new(AppendEntriesRequest {
@@ -182,7 +187,7 @@ async fn append_entries_rejected_stale_term() {
         let mut s = state.write().await;
         s.raft.term = 5;
     }
-    let service = NodeAgentService::new(state);
+    let service = NodeAgentService::new(state, ClientPool::new(test_token()));
 
     let resp = service
         .append_entries(Request::new(AppendEntriesRequest {
@@ -199,7 +204,7 @@ async fn append_entries_rejected_stale_term() {
 #[tokio::test]
 async fn add_peer_works() {
     let state = test_state("node-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     let resp = service
         .add_peer(Request::new(AddPeerRequest {
@@ -234,7 +239,7 @@ async fn remove_peer_works() {
             status: raft::Status::Operational,
         });
     }
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     let resp = service
         .remove_peer(Request::new(RemovePeerRequest {
@@ -267,7 +272,7 @@ fn make_proto_task(id: &str, deps: Vec<&str>) -> TaskSpec {
 #[tokio::test]
 async fn submit_job_accepted() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -296,7 +301,7 @@ async fn submit_job_accepted() {
 #[tokio::test]
 async fn submit_job_rejected_cycle() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     let resp = service
         .submit_job(Request::new(SubmitJobRequest {
@@ -317,7 +322,7 @@ async fn submit_job_rejected_cycle() {
 #[tokio::test]
 async fn submit_job_rejected_missing_dep() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     let resp = service
         .submit_job(Request::new(SubmitJobRequest {
@@ -338,7 +343,7 @@ async fn submit_job_rejected_missing_dep() {
 #[tokio::test]
 async fn report_task_result_updates_state() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -405,7 +410,7 @@ async fn report_task_result_updates_state() {
 #[tokio::test]
 async fn report_task_result_completes_job() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -465,7 +470,7 @@ async fn report_task_result_completes_job() {
 #[tokio::test]
 async fn report_failed_task_marks_job_failed() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -521,7 +526,7 @@ async fn report_failed_task_marks_job_failed() {
 #[tokio::test]
 async fn get_job_status_returns_not_found_for_missing_job() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -542,7 +547,7 @@ async fn get_job_status_returns_not_found_for_missing_job() {
 #[tokio::test]
 async fn get_job_status_returns_pending_after_submit() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -572,7 +577,7 @@ async fn get_job_status_returns_pending_after_submit() {
 #[tokio::test]
 async fn get_job_status_returns_running() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -612,7 +617,7 @@ async fn get_job_status_returns_running() {
 #[tokio::test]
 async fn get_job_status_returns_completed() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -653,7 +658,7 @@ async fn get_job_status_returns_completed() {
 #[tokio::test]
 async fn get_job_status_returns_failed_with_error() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
 
     {
         let mut s = state.write().await;
@@ -695,7 +700,7 @@ async fn get_job_status_returns_failed_with_error() {
 #[tokio::test]
 async fn task_that_never_ran_fails_the_job() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
     {
         let mut s = state.write().await;
         s.raft.role = raft::Role::Leader;
@@ -741,7 +746,7 @@ async fn task_that_never_ran_fails_the_job() {
 #[tokio::test]
 async fn task_without_kind_is_rejected() {
     let state = test_state("leader-1");
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), ClientPool::new(test_token()));
     let bad = TaskSpec {
         kind: None,
         ..make_proto_task("a", vec![])

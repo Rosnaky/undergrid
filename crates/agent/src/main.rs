@@ -19,10 +19,14 @@ use agent::{
     system::SystemSnapshot,
 };
 use clap::Parser;
-use mesh::undergrid::node_agent_server::NodeAgentServer;
+use mesh::{
+    auth::{CheckToken, Token},
+    undergrid::node_agent_server::NodeAgentServer,
+};
 use raft::Role;
 use scheduler::drf::DrfScheduler;
 use tokio::{signal, sync::RwLock};
+use tonic::service::interceptor::InterceptedService;
 
 #[derive(Parser)]
 #[command(name = "agent")]
@@ -53,6 +57,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| "agent=info".into()),
         )
         .init();
+
+    let token = match Token::load() {
+        Ok(token) => token,
+        Err(e) => {
+            tracing::error!("{}", e);
+            std::process::exit(1);
+        }
+    };
 
     // Load or create config
     let mut config: NodeConfig = match NodeConfig::load_or_create(args.port) {
@@ -107,7 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         s.last_snapshot = Some(system_snapshot.clone());
     }
 
-    let client_pool = Arc::new(ClientPool::new());
+    let client_pool = Arc::new(ClientPool::new(token.clone()));
 
     // Get client if it is not a leader node
     let addr = SocketAddr::from((bind_address, config.port));
@@ -121,13 +133,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     });
 
-    let service = NodeAgentService::new(state.clone());
+    let service = NodeAgentService::new(state.clone(), client_pool.as_ref().clone());
 
     tracing::info!(node_id = %config.node_id, %addr, "Undergrid node starting");
 
     let grpc_handle = tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(NodeAgentServer::new(service).max_decoding_message_size(MAX_MESSAGE_BYTES))
+            .add_service(InterceptedService::new(
+                NodeAgentServer::new(service).max_decoding_message_size(MAX_MESSAGE_BYTES),
+                CheckToken(token),
+            ))
             .serve(addr),
     );
 
