@@ -110,4 +110,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: undergrid-binary
-          path: target/release/undergrid
+          path: |
+            target/release/agent
+            target/release/cli
+          if-no-files-found: error
