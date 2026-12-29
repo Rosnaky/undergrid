@@ -73,20 +73,9 @@ impl NodeAgent for NodeAgentService {
             "Registering node"
         );
 
-        let state = self.state.read().await;
-        let existing_peers = state.raft.peers.clone();
-        let peer_node_info = NodeInfo {
-            node_id: node_info.node_id.clone(),
-            hostname: node_info.hostname.clone(),
-            ip_address: node_info.ip_address.clone(),
-            port: node_info.port,
-            resources: state.last_snapshot.as_ref().map(ResourceSnapshot::from),
-        };
-        drop(state);
-
-        // Scope in closure to avoid deadlock of mutex
-        {
+        let (existing_peers, peer_list) = {
             let mut state = self.state.write().await;
+            let existing_peers = state.raft.peers.clone();
             state.raft.add_peer(raft::Peer {
                 node_id: node_info.node_id.clone(),
                 hostname: node_info.hostname.clone(),
@@ -95,13 +84,8 @@ impl NodeAgent for NodeAgentService {
                 last_seen: Instant::now(),
                 status: raft::Status::Operational,
             });
-        }
 
-        let peer_list = {
-            let state = self.state.read().await;
-            let mut peers: Vec<NodeInfo> = state
-                .raft
-                .peers
+            let mut peer_list: Vec<NodeInfo> = existing_peers
                 .iter()
                 .map(|p| NodeInfo {
                     node_id: p.node_id.clone(),
@@ -111,19 +95,21 @@ impl NodeAgent for NodeAgentService {
                     resources: None,
                 })
                 .collect();
-
-            peers.push(peer_node_info.clone());
-
-            peers
+            // Include self
+            peer_list.push(NodeInfo {
+                node_id: state.raft.node_id.clone(),
+                hostname: state.hostname.clone(),
+                ip_address: state.bind_address.clone(),
+                port: state.port as u32,
+                resources: state.last_snapshot.as_ref().map(ResourceSnapshot::from),
+            });
+            (existing_peers, peer_list)
         };
 
-        let state = self.state.read().await;
         let pool_clone = self.client_pool.clone();
-
-        drop(state);
         tokio::spawn(async move {
             for peer in existing_peers {
-                let _ = add_peer(&pool_clone, &peer.addr(), peer_node_info.clone()).await;
+                let _ = add_peer(&pool_clone, &peer.addr(), node_info.clone()).await;
             }
         });
 

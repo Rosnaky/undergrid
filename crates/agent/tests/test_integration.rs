@@ -322,7 +322,7 @@ async fn single_node_elects_itself() {
     let n = start_node("solo", port).await;
     let pool = ClientPool::new();
 
-    run_raft_ticks(&[&n.state], &pool, Duration::from_millis(500)).await;
+    run_raft_ticks(&[&n.state], &pool, Duration::from_millis(1500)).await;
 
     assert!(matches!(get_role(&n.state).await, raft::Role::Leader));
     assert_eq!(get_leader_id(&[&n.state]).await, Some("solo".to_string()));
@@ -979,7 +979,7 @@ async fn nodes_join_one_at_a_time() {
 
     // Start with one node
     let n1 = start_node("A", ports[0]).await;
-    run_raft_ticks(&[&n1.state], &pool, Duration::from_millis(500)).await;
+    run_raft_ticks(&[&n1.state], &pool, Duration::from_millis(1500)).await;
     assert!(matches!(get_role(&n1.state).await, raft::Role::Leader));
 
     // Add second node
@@ -2227,7 +2227,7 @@ async fn silent_peer_does_not_stall_the_raft_tick() {
 
     let start = Instant::now();
     agent::node::runner::handle_raft_tick(&n.state, &ClientPool::new()).await;
-    assert!(start.elapsed() < Duration::from_millis(150));
+    assert!(start.elapsed() < Duration::from_millis(400));
 
     shutdown_node(n);
 }

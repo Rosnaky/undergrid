@@ -5,6 +5,9 @@ use std::{
 
 use rand::RngExt;
 
+/// Leaves room for slow Tailscale links
+pub const ELECTION_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 500..=1000;
+
 #[derive(Debug, Clone)]
 pub enum Role {
     Follower,
@@ -97,7 +100,7 @@ impl RaftNode {
             node_id,
             peers,
             leader_id: None,
-            election_timeout_ms: rng.random_range(150..=300),
+            election_timeout_ms: rng.random_range(ELECTION_TIMEOUT_MS),
             last_heartbeat: Instant::now(),
             votes_received: HashSet::new(),
         }
@@ -339,7 +342,7 @@ impl RaftNode {
     fn reset_election_timeout(&mut self) {
         let mut rng = rand::rng();
 
-        self.election_timeout_ms = rng.random_range(150..=300);
+        self.election_timeout_ms = rng.random_range(ELECTION_TIMEOUT_MS);
     }
 
     fn update_last_seen(&mut self, node_id: String) {

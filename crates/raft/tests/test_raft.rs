@@ -490,7 +490,7 @@ fn append_entries_clears_voted_for() {
 #[test]
 fn append_entries_resets_election_timer() {
     let mut n = node("B", vec![peer("A", "A", 0)]);
-    n.last_heartbeat = Instant::now() - Duration::from_millis(400);
+    n.last_heartbeat = Instant::now() - Duration::from_millis(1100);
     assert!(n.should_start_election());
     n.handle_append_entries_request("A".to_string(), 1);
     assert!(!n.should_start_election());
@@ -596,8 +596,7 @@ fn quorum_5_nodes() {
 fn election_timeout_in_valid_range() {
     for _ in 0..100 {
         let n = node("A", vec![peer("B", "B", 1)]);
-        assert!(n.election_timeout_ms >= 150);
-        assert!(n.election_timeout_ms <= 300);
+        assert!(raft::ELECTION_TIMEOUT_MS.contains(&n.election_timeout_ms));
     }
 }
 
@@ -610,7 +609,7 @@ fn should_not_start_election_immediately() {
 #[test]
 fn should_start_election_after_timeout() {
     let mut n = node("A", vec![peer("B", "B", 1)]);
-    n.last_heartbeat = Instant::now() - Duration::from_millis(500);
+    n.last_heartbeat = Instant::now() - Duration::from_millis(1100);
     assert!(n.should_start_election());
 }
 

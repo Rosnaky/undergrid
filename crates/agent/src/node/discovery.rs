@@ -1,14 +1,82 @@
-use std::{sync::Arc, time::Instant};
+use std::{sync::Arc, time::Duration, time::Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::RwLock;
 
 use crate::{
     client::{client_pool::ClientPool, register_with_leader},
-    node::state::NodeState,
+    node::{state::NodeState, tailscale},
 };
 
-pub fn advertise(node_id: &str, hostname: &str, port: u16) -> ServiceDaemon {
+const TAILNET_POLL: Duration = Duration::from_secs(10);
+
+/// Register with the node at `addr` and add every peer it knows
+async fn join(client_pool: &ClientPool, addr: &str, state: &Arc<RwLock<NodeState>>) -> bool {
+    match register_with_leader(client_pool, addr, state).await {
+        Ok(resp) if resp.accepted => {
+            let mut s = state.write().await;
+            for peer in resp.peers {
+                s.raft.add_peer(raft::Peer {
+                    node_id: peer.node_id,
+                    hostname: peer.hostname,
+                    ip_address: peer.ip_address,
+                    port: peer.port,
+                    last_seen: Instant::now(),
+                    status: raft::Status::Operational,
+                });
+            }
+            tracing::info!(addr, "Joined node");
+            true
+        }
+        Ok(_) => {
+            tracing::warn!(addr, "Peer rejected registration");
+            false
+        }
+        Err(e) => {
+            tracing::debug!(addr, "No agent reachable: {}", e);
+            false
+        }
+    }
+}
+
+/// Join agents on online Tailscale machines using the same port
+pub async fn discover_tailnet(state: &Arc<RwLock<NodeState>>, client_pool: &ClientPool) {
+    let tailnet = match tailscale::status().await {
+        Ok(tailnet) => tailnet,
+        Err(e) => {
+            tracing::debug!("Skipping Tailscale discovery: {}", e);
+            return;
+        }
+    };
+
+    let new_addrs: Vec<String> = {
+        let s = state.read().await;
+        tailnet
+            .online_peers
+            .iter()
+            .map(|ip| format!("http://{}:{}", ip, s.port))
+            .filter(|addr| !s.raft.is_peer_by_addr(addr))
+            .collect()
+    };
+
+    let mut joins = tokio::task::JoinSet::new();
+    for addr in new_addrs {
+        let (state, pool) = (state.clone(), client_pool.clone());
+        joins.spawn(async move { join(&pool, &addr, &state).await });
+    }
+    joins.join_all().await;
+}
+
+pub fn poll_tailnet(state: Arc<RwLock<NodeState>>, client_pool: Arc<ClientPool>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(TAILNET_POLL).await;
+            discover_tailnet(&state, &client_pool).await;
+        }
+    });
+}
+
+pub fn advertise(node_id: &str, hostname: &str, ip: &str, port: u16) -> ServiceDaemon {
     let mdns = ServiceDaemon::new().expect("Failed to create mDNS daemon");
 
     let service_type = "_undergrid._tcp.local.";
@@ -19,15 +87,8 @@ pub fn advertise(node_id: &str, hostname: &str, port: u16) -> ServiceDaemon {
         format!("{}.local.", hostname.trim_end_matches('.'))
     };
 
-    let service_info = ServiceInfo::new(
-        service_type,
-        node_id,
-        &mdns_hostname,
-        "127.0.0.1", // Hardcode to local network for now
-        port,
-        None,
-    )
-    .expect("Failed to create service info");
+    let service_info = ServiceInfo::new(service_type, node_id, &mdns_hostname, ip, port, None)
+        .expect("Failed to create service info");
 
     mdns.register(service_info)
         .expect("Failed to register mDNS service");
@@ -58,13 +119,19 @@ pub fn discover_peers(state: Arc<RwLock<NodeState>>, client_pool: Arc<ClientPool
                     let discovered_port = info.get_port();
                     let discovered_host = info.get_hostname().trim_end_matches('.').to_string();
 
-                    let addr = match info.get_addresses().iter().next() {
-                        Some(ip) => format!("http://{}:{}", ip, discovered_port),
+                    let ip = match info.get_addresses().iter().next() {
+                        Some(ip) => ip.to_ip_addr(),
                         None => continue,
                     };
+                    let addr = format!("http://{}:{}", ip, discovered_port);
 
                     let dominated = {
                         let s = state.read().await;
+
+                        // Nodes on 127.0.0.1 only connect to each other
+                        if ip.is_loopback() != s.bind_address.starts_with("127.") {
+                            continue;
+                        }
 
                         // Skip if self
                         if info.get_fullname().contains(&s.raft.node_id) {
@@ -82,24 +149,7 @@ pub fn discover_peers(state: Arc<RwLock<NodeState>>, client_pool: Arc<ClientPool
                             "Discovered new Undergrid node via mDNS"
                         );
 
-                        match register_with_leader(&client_pool, &addr, &state).await {
-                            Ok(resp) if resp.accepted => {
-                                let mut s = state.write().await;
-                                resp.peers.iter().for_each(|peer| {
-                                    s.raft.add_peer(raft::Peer {
-                                        node_id: peer.node_id.clone(),
-                                        hostname: peer.hostname.clone(),
-                                        ip_address: peer.ip_address.clone(),
-                                        port: peer.port,
-                                        last_seen: Instant::now(),
-                                        status: raft::Status::Operational,
-                                    });
-                                });
-                                tracing::info!("Auto-joined via mDNS");
-                            }
-                            Ok(_) => tracing::warn!("mDNS peer rejected registration"),
-                            Err(e) => tracing::warn!("Failed to register with mDNS peer: {}", e),
-                        }
+                        join(&client_pool, &addr, &state).await;
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {

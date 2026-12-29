@@ -1,9 +1,18 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
 
 use agent::{
     client::{client_pool::ClientPool, send_heartbeat},
     config::NodeConfig,
-    node::{runner::handle_orchestrator_tick, runner::handle_raft_tick, state::NodeState},
+    node::{
+        discovery::{discover_tailnet, poll_tailnet},
+        runner::{handle_orchestrator_tick, handle_raft_tick},
+        state::NodeState,
+        tailscale,
+    },
     orchestrator::Orchestrator,
     server::node_agent::NodeAgentService,
     system::SystemSnapshot,
@@ -20,6 +29,10 @@ use tokio::{signal, sync::RwLock};
 struct Args {
     #[arg(long, default_value_t = 7070)]
     port: u16,
+
+    /// Address for other nodes to connect to. Defaults to the Tailscale address
+    #[arg(long)]
+    bind: Option<Ipv4Addr>,
 
     #[arg(long)]
     join_hostname: Option<String>,
@@ -52,6 +65,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Override port from argument
     config.port = args.port;
 
+    // Use either Tailscale or mDNS so that local test nodes do not join the real cluster
+    let (bind_address, on_tailnet) = match args.bind {
+        Some(ip) if ip.is_unspecified() => {
+            tracing::error!("--bind needs an address other nodes can reach, not {}", ip);
+            std::process::exit(1);
+        }
+        Some(ip) => (ip, false),
+        None => match tailscale::status().await {
+            Ok(tailnet) => (tailnet.own_ip, true),
+            Err(e) => {
+                tracing::warn!("No Tailscale address, using this machine only: {}", e);
+                (Ipv4Addr::LOCALHOST, false)
+            }
+        },
+    };
+
     let system_snapshot: SystemSnapshot = match SystemSnapshot::collect() {
         Ok(snapshot) => snapshot,
         Err(e) => {
@@ -65,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(RwLock::new(NodeState::new(
         config.node_id.clone(),
         system_snapshot.hostname.clone(),
-        config.bind_address.clone(),
+        bind_address.to_string(),
         config.port,
         orchestrator,
     )));
@@ -80,16 +109,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client_pool = Arc::new(ClientPool::new());
 
     // Get client if it is not a leader node
-    let addr: SocketAddr = format!("{}:{}", config.bind_address, config.port)
-        .parse()
-        .expect("Invalid bind address");
+    let addr = SocketAddr::from((bind_address, config.port));
 
-    let _mdns =
-        agent::node::discovery::advertise(&config.node_id, &system_snapshot.hostname, config.port);
+    let _mdns = (!on_tailnet).then(|| {
+        agent::node::discovery::advertise(
+            &config.node_id,
+            &system_snapshot.hostname,
+            &bind_address.to_string(),
+            config.port,
+        )
+    });
 
     let service = NodeAgentService::new(state.clone());
 
-    tracing::info!(node_id = %config.node_id, "Undergrid node starting");
+    tracing::info!(node_id = %config.node_id, %addr, "Undergrid node starting");
 
     let grpc_handle = tokio::spawn(
         tonic::transport::Server::builder()
@@ -100,11 +133,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let disc_state = Arc::clone(&state);
     let disc_pool = Arc::clone(&client_pool);
 
+    // Join existing cluster before starting raft
+    if on_tailnet {
+        discover_tailnet(&state, &client_pool).await;
+        poll_tailnet(Arc::clone(&state), Arc::clone(&client_pool));
+    }
+    state.write().await.raft.last_heartbeat = Instant::now();
+
     // Run raft separately so that dispatches do not block it
     let raft_state = Arc::clone(&state);
     let raft_pool = Arc::clone(&client_pool);
     let mut raft_handle = tokio::spawn(async move {
-        let mut raft_interval = tokio::time::interval(std::time::Duration::from_millis(10));
+        let mut raft_interval = tokio::time::interval(std::time::Duration::from_millis(50));
         loop {
             raft_interval.tick().await;
             handle_raft_tick(&raft_state, &raft_pool).await;
@@ -117,7 +157,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut orchestrator_interval = tokio::time::interval(std::time::Duration::from_millis(500));
 
-    agent::node::discovery::discover_peers(disc_state, disc_pool);
+    if !on_tailnet {
+        agent::node::discovery::discover_peers(disc_state, disc_pool);
+    }
 
     loop {
         tokio::select! {
