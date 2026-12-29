@@ -595,3 +595,39 @@ fn lost_tasks_run_again_and_first_result_counts() {
         TaskState::Completed { .. }
     ));
 }
+
+#[test]
+fn task_unknown_to_its_node_runs_again_after_a_grace_period() {
+    let mut orch = Orchestrator::new(DrfScheduler);
+    orch.submit_job(make_job_spec("job-1", vec![make_task("a", vec![])]))
+        .unwrap();
+    orch.schedule_ready_tasks("job-1", &make_nodes(1));
+    assert!(!orch.requeue_missing_tasks("node-0", &[]), "just started");
+
+    let long_ago = std::time::Instant::now() - Duration::from_secs(60);
+    if let Some(job) = orch.jobs.get_mut("job-1") {
+        job.spec.tasks.get_mut("a").unwrap().state = TaskState::Running {
+            node_id: "node-0".to_string(),
+            started_at: long_ago,
+        };
+    }
+    assert!(!orch.requeue_missing_tasks("node-0", &["job-1/a".to_string()]));
+    assert!(!orch.requeue_missing_tasks("node-1", &[]), "other node");
+    assert!(orch.requeue_missing_tasks("node-0", &[]));
+}
+
+#[test]
+fn old_finished_jobs_are_forgotten() {
+    let mut orch = Orchestrator::new(DrfScheduler);
+    for i in 0..101 {
+        let id = format!("job-{i}");
+        orch.submit_job(make_job_spec(&id, vec![make_task("a", vec![])]))
+            .unwrap();
+        orch.schedule_ready_tasks(&id, &make_nodes(1));
+        orch.handle_task_result(&id, &"a".to_string(), true, make_output(0))
+            .unwrap();
+        assert!(orch.complete_job(&id));
+    }
+    assert_eq!(orch.jobs.len(), 100);
+    assert!(!orch.jobs.contains_key("job-0"));
+}

@@ -1,6 +1,9 @@
 pub mod orchestrator_error;
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
 
 use runtime::{
     job::{Job, JobId, JobSpec, JobState},
@@ -10,8 +13,20 @@ use scheduler::{NodeResources, Scheduler};
 
 use crate::orchestrator::orchestrator_error::OrchestratorError;
 
+/// Finished jobs to keep in memory
+const MAX_FINISHED_JOBS: usize = 100;
+
+/// Time for a dispatched task to show up in heartbeats
+const MISSING_TASK_GRACE: Duration = Duration::from_secs(10);
+
+pub fn task_key(job_id: &str, task_id: &str) -> String {
+    format!("{}/{}", job_id, task_id)
+}
+
 pub struct Orchestrator {
     pub jobs: HashMap<JobId, Job>,
+    /// Oldest first
+    finished: VecDeque<JobId>,
     scheduler: Box<dyn Scheduler + Send + Sync>,
 }
 
@@ -19,6 +34,7 @@ impl Orchestrator {
     pub fn new<S: Scheduler + Send + Sync + 'static>(scheduler: S) -> Self {
         Self {
             jobs: HashMap::new(),
+            finished: VecDeque::new(),
             scheduler: Box::new(scheduler),
         }
     }
@@ -38,6 +54,7 @@ impl Orchestrator {
             )));
         }
 
+        self.finished.retain(|id| *id != job_id);
         self.jobs.insert(
             job_id,
             Job {
@@ -152,8 +169,62 @@ impl Orchestrator {
         }
     }
 
+    /// Replace jobs with the leader's copy
+    pub fn restore(&mut self, jobs: Vec<Job>) {
+        self.finished = jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.state,
+                    JobState::Completed { .. } | JobState::Failed { .. }
+                )
+            })
+            .map(|j| j.spec.id.clone())
+            .collect();
+        self.jobs = jobs.into_iter().map(|j| (j.spec.id.clone(), j)).collect();
+    }
+
+    /// CPU, memory and disk used by running tasks per node
+    /// shortcut: running services are not counted, fix when the CLI can submit them
+    pub fn reserved_resources(&self) -> HashMap<&str, (f64, u64, u64)> {
+        let mut reserved: HashMap<&str, (f64, u64, u64)> = HashMap::new();
+        for task in self.jobs.values().flat_map(|j| j.spec.tasks.values()) {
+            if let TaskState::Running { node_id, .. } = &task.state {
+                let node = reserved.entry(node_id).or_default();
+                node.0 += task.spec.resources.cpu_cores;
+                node.1 = node.1.saturating_add(task.spec.resources.memory_bytes);
+                node.2 = node.2.saturating_add(task.spec.resources.disk_bytes);
+            }
+        }
+        reserved
+    }
+
+    /// Requeue tasks that the node no longer knows, e.g. after a restart
+    pub fn requeue_missing_tasks(&mut self, node: &str, known: &[String]) -> bool {
+        let known: HashSet<&str> = known.iter().map(String::as_str).collect();
+        let mut changed = false;
+        for (job_id, job) in &mut self.jobs {
+            for (task_id, task) in &mut job.spec.tasks {
+                if let TaskState::Running {
+                    node_id,
+                    started_at,
+                } = &task.state
+                    && node_id == node
+                    && started_at.elapsed() > MISSING_TASK_GRACE
+                    && !known.contains(task_key(job_id, task_id).as_str())
+                {
+                    tracing::warn!(%job_id, %task_id, node, "Node does not know this task, requeueing");
+                    task.state = TaskState::Pending;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Requeue tasks of nodes that left. A task may run more than once
-    pub fn requeue_lost_tasks(&mut self, is_alive: impl Fn(&str) -> bool) {
+    pub fn requeue_lost_tasks(&mut self, is_alive: impl Fn(&str) -> bool) -> bool {
+        let mut changed = false;
         for task in self
             .jobs
             .values_mut()
@@ -164,8 +235,10 @@ impl Orchestrator {
             {
                 tracing::warn!(task_id = %task.spec.id, node = %node_id, "Node lost, requeueing task");
                 task.state = TaskState::Pending;
+                changed = true;
             }
         }
+        changed
     }
 
     /*
@@ -216,6 +289,13 @@ impl Orchestrator {
                 duration,
             }
         };
+
+        self.finished.push_back(job_id.clone());
+        if self.finished.len() > MAX_FINISHED_JOBS
+            && let Some(oldest) = self.finished.pop_front()
+        {
+            self.jobs.remove(&oldest);
+        }
 
         true
     }

@@ -7,6 +7,7 @@ use std::{
 use agent::{
     client::{client_pool::ClientPool, send_heartbeat},
     config::NodeConfig,
+    defines::MAX_MESSAGE_BYTES,
     node::{
         discovery::{discover_tailnet, poll_tailnet},
         runner::{handle_orchestrator_tick, handle_raft_tick},
@@ -126,7 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let grpc_handle = tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(NodeAgentServer::new(service))
+            .add_service(NodeAgentServer::new(service).max_decoding_message_size(MAX_MESSAGE_BYTES))
             .serve(addr),
     );
 

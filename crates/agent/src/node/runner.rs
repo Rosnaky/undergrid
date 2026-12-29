@@ -1,15 +1,16 @@
 use std::{sync::Arc, time::Instant};
 
+use mesh::undergrid::{JobSnapshot, ReplicateJobsRequest};
 use raft::{RaftMessage, Role};
 use runtime::task::TaskSpec;
-use scheduler::NodeResources;
 use tokio::sync::RwLock;
 
 use crate::{
     client::{
-        client_pool::ClientPool, dispatch_task, remove_peer, send_append_entries, send_vote_request,
+        client_pool::ClientPool, dispatch_task, remove_peer, replicate_jobs, send_append_entries,
+        send_vote_request,
     },
-    defines::OFFLINE_TIMEOUT_MS,
+    defines::{OFFLINE_TIMEOUT_MS, QUORUM_TIMEOUT_MS},
     node::state::NodeState,
 };
 
@@ -38,19 +39,21 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
             } = msg
             {
                 let pool = pool.clone();
-                let peer_node_id = {
+                let (data_version, peer_node_id) = {
                     let s = state.read().await;
-                    s.raft
+                    let id = s
+                        .raft
                         .peers
                         .iter()
                         .find(|p| p.addr() == to)
                         .map(|p| p.node_id.clone())
-                        .unwrap_or(to.clone())
+                        .unwrap_or(to.clone());
+                    (s.raft.data_version, id)
                 };
                 vote_futures.push(tokio::spawn(async move {
                     (
                         peer_node_id,
-                        send_vote_request(&pool, &to, candidate_id, term).await,
+                        send_vote_request(&pool, &to, candidate_id, term, data_version).await,
                     )
                 }));
             }
@@ -77,8 +80,13 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
         // Check for offline nodes
         let remove_peer_msgs = {
             let mut s = state.write().await;
-            s.raft
-                .handle_offline_timeout(Instant::now(), OFFLINE_TIMEOUT_MS)
+            let now = Instant::now();
+            // Step down before removing peers
+            if s.raft.step_down_without_quorum(now, QUORUM_TIMEOUT_MS) {
+                tracing::warn!("Lost contact with the majority, stepping down");
+                return;
+            }
+            s.raft.handle_offline_timeout(now, OFFLINE_TIMEOUT_MS)
         };
 
         let mut remove_peer_futures = vec![];
@@ -139,6 +147,9 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
             match handle.await {
                 Ok((_, Ok(resp))) => {
                     let mut s = state.write().await;
+                    if let Some(version) = resp.data_version {
+                        s.replicated.insert(resp.node_id.clone(), version.into());
+                    }
                     s.raft
                         .handle_append_entries_response(resp.node_id, resp.term, resp.success);
                 }
@@ -150,6 +161,61 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
                 }
             }
         }
+
+        send_jobs_to_followers(state, pool).await;
+    }
+}
+
+/// Send jobs to followers that are behind, without blocking heartbeats
+async fn send_jobs_to_followers(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
+    let mut guard = state.write().await;
+    let s = &mut *guard;
+    let version = s.raft.data_version;
+    if !matches!(s.raft.role, Role::Leader) || version.1 == 0 {
+        return;
+    }
+
+    let behind: Vec<(String, String)> = s
+        .raft
+        .peers
+        .iter()
+        .filter(|p| s.replicated.get(&p.node_id).is_none_or(|v| *v < version))
+        .filter(|p| !s.replicating.contains(&p.node_id))
+        .map(|p| (p.node_id.clone(), p.addr()))
+        .collect();
+    if behind.is_empty() {
+        return;
+    }
+
+    let request = ReplicateJobsRequest {
+        term: s.raft.term,
+        leader_id: s.raft.node_id.clone(),
+        data_version: Some(version.into()),
+        jobs: s
+            .orchestrator
+            .jobs
+            .values()
+            .map(JobSnapshot::from)
+            .collect(),
+    };
+    for (node_id, addr) in behind {
+        s.replicating.insert(node_id.clone());
+        let (state, pool, request) = (state.clone(), pool.clone(), request.clone());
+        tokio::spawn(async move {
+            let result = replicate_jobs(&pool, &addr, request).await;
+            let mut s = state.write().await;
+            s.replicating.remove(&node_id);
+            match result {
+                Ok(resp) => {
+                    if let Some(version) = resp.data_version {
+                        s.replicated.insert(node_id.clone(), version.into());
+                    }
+                    s.raft
+                        .handle_append_entries_response(node_id, resp.term, true);
+                }
+                Err(e) => tracing::warn!(peer = %node_id, "Replicating jobs failed: {}", e),
+            }
+        });
     }
 }
 
@@ -166,7 +232,14 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
         let raft = &s.raft;
         let is_alive = |id: &str| id == raft.node_id || raft.is_peer_by_node_id(id);
         s.peer_resources.retain(|id, _| is_alive(id));
-        s.orchestrator.requeue_lost_tasks(is_alive);
+        let lost = s.orchestrator.requeue_lost_tasks(is_alive);
+        // Followers are checked on heartbeat
+        let missing = s
+            .orchestrator
+            .requeue_missing_tasks(&s.raft.node_id, &s.running_tasks);
+        if lost || missing {
+            s.raft.bump_data_version();
+        }
 
         let job_count = s.orchestrator.jobs.len();
         tracing::debug!(
@@ -176,40 +249,18 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
             s.last_snapshot.is_some()
         );
 
-        let nodes: Vec<NodeResources> = {
-            let mut resources = Vec::new();
-
-            if let Some(ref snapshot) = s.last_snapshot {
-                resources.push(NodeResources {
-                    node_id: s.raft.node_id.clone(),
-                    available_cpu: snapshot.cpu.cpu_cores as f64,
-                    available_memory_bytes: snapshot.memory.memory_available_bytes,
-                    available_disk_bytes: snapshot.disk.disk_available_bytes,
-                    available_gpu: 0,
-                });
-            }
-
-            for (node_id, snapshot) in &s.peer_resources {
-                resources.push(NodeResources {
-                    node_id: node_id.clone(),
-                    available_cpu: snapshot.cpu.cpu_cores as f64,
-                    available_memory_bytes: snapshot.memory.memory_available_bytes,
-                    available_disk_bytes: snapshot.disk.disk_available_bytes,
-                    available_gpu: 0,
-                });
-            }
-
-            resources
-        };
-
         let mut all_dispatches = Vec::new();
 
         let job_ids: Vec<String> = s.orchestrator.jobs.keys().cloned().collect();
         for job_id in &job_ids {
+            let nodes = s.free_resources();
             let dispatches = s.orchestrator.schedule_ready_tasks(job_id, &nodes);
             for (spec, node_id) in &dispatches {
                 all_dispatches.push((job_id.clone(), spec.clone(), node_id.clone()));
             }
+        }
+        if !all_dispatches.is_empty() {
+            s.raft.bump_data_version();
         }
 
         all_dispatches
@@ -246,7 +297,12 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
             Some(e) => {
                 tracing::error!(task_id = %task_id, "Dispatch failed, requeueing: {}", e);
                 let mut s = state.write().await;
+                // The new leader owns the jobs now
+                if !matches!(s.raft.role, Role::Leader) {
+                    return;
+                }
                 s.orchestrator.requeue_task(&job_id, &task_id);
+                s.raft.bump_data_version();
             }
         }
     }

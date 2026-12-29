@@ -123,6 +123,7 @@ async fn vote_grants_for_higher_term() {
         .vote(Request::new(VoteRequest {
             candidate_id: "node-2".to_string(),
             term: 1,
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -145,6 +146,7 @@ async fn vote_rejects_stale_term() {
         .vote(Request::new(VoteRequest {
             candidate_id: "node-2".to_string(),
             term: 3,
+            ..Default::default()
         }))
         .await
         .unwrap()

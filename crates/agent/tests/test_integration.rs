@@ -2262,7 +2262,7 @@ async fn leader_that_steps_down_mid_tick_sends_no_heartbeats() {
         .write()
         .await
         .raft
-        .handle_vote_request("C".to_string(), 5);
+        .handle_vote_request("C".to_string(), 5, (0, 0));
     tick.await.unwrap();
 
     assert_eq!(b.state.read().await.raft.leader_id, None);
@@ -2341,4 +2341,118 @@ async fn submit_is_rejected_when_leadership_is_lost_midway() {
     assert!(n.state.read().await.orchestrator.jobs.is_empty());
 
     shutdown_node(n);
+}
+
+#[tokio::test]
+async fn jobs_survive_the_loss_of_the_leader() {
+    use mesh::undergrid::{
+        GetJobStatusRequest, SubmitJobRequest, node_agent_client::NodeAgentClient,
+    };
+
+    let (n1, n2, n3, pool) = start_3_node_cluster().await;
+    let mut nodes = vec![n1, n2, n3];
+    let states: Vec<_> = nodes.iter().map(|n| n.state.clone()).collect();
+    run_raft_ticks(
+        &states.iter().collect::<Vec<_>>(),
+        &pool,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    let mut leader = usize::MAX;
+    for (i, state) in states.iter().enumerate() {
+        if matches!(get_role(state).await, raft::Role::Leader) {
+            leader = i;
+        }
+    }
+    let leader = nodes.remove(leader);
+
+    // Submitting only succeeds once a majority has the job, so ticks must run meanwhile
+    let mut client = NodeAgentClient::connect(format!("http://127.0.0.1:{}", nodes[0].port))
+        .await
+        .unwrap();
+    let state_refs: Vec<_> = states.iter().collect();
+    let (submitted, ()) = tokio::join!(
+        client.submit_job(SubmitJobRequest {
+            job_id: "job-1".to_string(),
+            tasks: vec![make_proto_task("a", vec![])],
+        }),
+        run_raft_ticks(&state_refs, &pool, Duration::from_secs(1))
+    );
+    let submitted = submitted.unwrap().into_inner();
+    assert!(submitted.accepted, "{}", submitted.error);
+
+    shutdown_node(leader);
+    let survivors: Vec<_> = nodes.iter().map(|n| &n.state).collect();
+    run_raft_ticks(&survivors, &pool, Duration::from_secs(3)).await;
+    assert_eq!(count_leaders(&survivors).await, 1);
+
+    let status = client
+        .get_job_status(GetJobStatusRequest {
+            job_id: "job-1".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(status.found, "the new leader must know the job");
+}
+
+#[tokio::test]
+async fn running_tasks_of_all_jobs_count_against_a_node() {
+    let n = start_node("A", allocate_port()).await;
+    set_fake_resources(&n.state).await; // 4 cores
+    {
+        let mut s = n.state.write().await;
+        s.raft.role = raft::Role::Leader;
+        for job in ["job-1", "job-2"] {
+            let mut task = make_proto_task("a", vec![]);
+            task.cpu_cores = 3.0;
+            submit_tasks_to_orchestrator(&mut s, job, vec![task]);
+        }
+    }
+    agent::node::runner::handle_orchestrator_tick(&n.state, &ClientPool::new()).await;
+
+    let s = n.state.read().await;
+    let running = s
+        .orchestrator
+        .jobs
+        .values()
+        .filter(|j| matches!(j.state, runtime::job::JobState::Running { .. }))
+        .count();
+    assert_eq!(running, 1, "two 3-core tasks do not fit on 4 cores");
+    assert_eq!(s.free_resources()[0].available_cpu, 1.0);
+}
+
+#[tokio::test]
+async fn failed_dispatch_after_stepping_down_keeps_the_job_version() {
+    // Accepts the dispatch but never answers
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let state = Arc::new(RwLock::new(NodeState::new(
+        "A".to_string(),
+        "test-host".to_string(),
+        "127.0.0.1".to_string(),
+        silent.local_addr().unwrap().port(),
+        Orchestrator::new(DrfScheduler),
+    )));
+    set_fake_resources(&state).await;
+    {
+        let mut s = state.write().await;
+        s.raft.role = raft::Role::Leader;
+        submit_tasks_to_orchestrator(&mut s, "job-1", vec![make_proto_task("a", vec![])]);
+    }
+
+    let tick_state = state.clone();
+    let tick = tokio::spawn(async move {
+        agent::node::runner::handle_orchestrator_tick(&tick_state, &ClientPool::new()).await;
+    });
+    sleep(Duration::from_millis(100)).await;
+    let version = {
+        let mut s = state.write().await;
+        s.raft.handle_append_entries_request("B".to_string(), 5);
+        s.raft.data_version
+    };
+    drop(silent);
+    tick.await.unwrap();
+
+    assert_eq!(state.read().await.raft.data_version, version);
 }

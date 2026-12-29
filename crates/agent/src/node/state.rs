@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use raft::RaftNode;
+use scheduler::NodeResources;
 use tokio::time::Instant;
 
 use crate::{orchestrator::Orchestrator, system::SystemSnapshot};
@@ -13,6 +14,8 @@ pub struct NodeState {
     pub last_snapshot: Option<SystemSnapshot>,
     pub peer_resources: HashMap<String, SystemSnapshot>, // node_id -> latest snapshot
     pub running_tasks: Vec<String>,
+    pub replicated: HashMap<String, (u64, u64)>, // node_id -> version of its jobs
+    pub replicating: HashSet<String>,            // node_ids being updated
     pub cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
@@ -34,6 +37,8 @@ impl NodeState {
             last_snapshot: None,
             peer_resources: HashMap::new(),
             running_tasks: Vec::new(),
+            replicated: HashMap::new(),
+            replicating: HashSet::new(),
             cluster_id: None,
             raft: RaftNode::new(node_id.clone(), Vec::new()),
             orchestrator,
@@ -42,6 +47,49 @@ impl NodeState {
 
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+
+    /// True if a majority has this version of the jobs
+    pub fn is_committed(&self, version: (u64, u64)) -> bool {
+        let holders = self
+            .raft
+            .peers
+            .iter()
+            .filter(|p| {
+                self.replicated
+                    .get(&p.node_id)
+                    .is_some_and(|v| *v >= version)
+            })
+            .count();
+        holders + 1 >= self.raft.quorum()
+    }
+
+    /// Free resources of each node
+    pub fn free_resources(&self) -> Vec<NodeResources> {
+        let reserved = self.orchestrator.reserved_resources();
+        self.last_snapshot
+            .iter()
+            .map(|snapshot| (&self.raft.node_id, snapshot))
+            .chain(&self.peer_resources)
+            .map(|(node_id, snapshot)| {
+                let (cpu, memory, disk) =
+                    reserved.get(node_id.as_str()).copied().unwrap_or_default();
+                // Tasks may not use all of their memory and disk yet
+                NodeResources {
+                    node_id: node_id.clone(),
+                    available_cpu: (snapshot.cpu.cpu_cores as f64 - cpu).max(0.0),
+                    available_memory_bytes: snapshot
+                        .memory
+                        .memory_available_bytes
+                        .min(snapshot.memory.memory_total_bytes.saturating_sub(memory)),
+                    available_disk_bytes: snapshot
+                        .disk
+                        .disk_available_bytes
+                        .min(snapshot.disk.disk_total_bytes.saturating_sub(disk)),
+                    available_gpu: 0,
+                }
+            })
+            .collect()
     }
 
     pub fn gather_cluster_resources(&self) -> HashMap<String, &SystemSnapshot> {

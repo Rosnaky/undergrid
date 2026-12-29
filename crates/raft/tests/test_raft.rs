@@ -100,9 +100,15 @@ fn elect_leader_3(a: &mut RaftNode, b: &mut RaftNode, c: &mut RaftNode) {
         } = msg
         {
             let (voter_id, resp) = if to == "http://B:1" {
-                ("B".to_string(), b.handle_vote_request(candidate_id, term))
+                (
+                    "B".to_string(),
+                    b.handle_vote_request(candidate_id, term, (0, 0)),
+                )
             } else {
-                ("C".to_string(), c.handle_vote_request(candidate_id, term))
+                (
+                    "C".to_string(),
+                    c.handle_vote_request(candidate_id, term, (0, 0)),
+                )
             };
             if let RaftMessage::VoteResponse { term, granted, .. } = resp {
                 a.handle_vote_response(voter_id, term, granted);
@@ -230,7 +236,7 @@ fn consecutive_elections_increment_term() {
 #[test]
 fn follower_grants_vote_to_first_candidate() {
     let mut n = node("B", vec![peer("A", "A", 0), peer("C", "C", 2)]);
-    let resp = n.handle_vote_request("A".to_string(), 1);
+    let resp = n.handle_vote_request("A".to_string(), 1, (0, 0));
     match resp {
         RaftMessage::VoteResponse { granted, term, .. } => {
             assert!(granted);
@@ -245,8 +251,8 @@ fn follower_grants_vote_to_first_candidate() {
 #[test]
 fn follower_rejects_second_candidate_same_term() {
     let mut n = node("C", vec![peer("A", "A", 0), peer("B", "B", 1)]);
-    n.handle_vote_request("A".to_string(), 1);
-    let resp = n.handle_vote_request("B".to_string(), 1);
+    n.handle_vote_request("A".to_string(), 1, (0, 0));
+    let resp = n.handle_vote_request("B".to_string(), 1, (0, 0));
     match resp {
         RaftMessage::VoteResponse { granted, .. } => assert!(!granted),
         _ => panic!("Expected VoteResponse"),
@@ -257,8 +263,8 @@ fn follower_rejects_second_candidate_same_term() {
 #[test]
 fn follower_grants_vote_again_to_same_candidate() {
     let mut n = node("B", vec![peer("A", "A", 0), peer("C", "C", 2)]);
-    n.handle_vote_request("A".to_string(), 1);
-    let resp = n.handle_vote_request("A".to_string(), 1);
+    n.handle_vote_request("A".to_string(), 1, (0, 0));
+    let resp = n.handle_vote_request("A".to_string(), 1, (0, 0));
     match resp {
         RaftMessage::VoteResponse { granted, .. } => assert!(granted),
         _ => panic!("Expected VoteResponse"),
@@ -269,7 +275,7 @@ fn follower_grants_vote_again_to_same_candidate() {
 fn reject_vote_for_stale_term() {
     let mut n = node("B", vec![peer("A", "A", 0), peer("C", "C", 2)]);
     n.term = 5;
-    let resp = n.handle_vote_request("A".to_string(), 3);
+    let resp = n.handle_vote_request("A".to_string(), 3, (0, 0));
     match resp {
         RaftMessage::VoteResponse { granted, term, .. } => {
             assert!(!granted);
@@ -285,7 +291,7 @@ fn higher_term_vote_request_causes_step_down() {
     n.role = Role::Leader;
     n.term = 3;
     n.leader_id = Some("B".to_string());
-    let resp = n.handle_vote_request("A".to_string(), 5);
+    let resp = n.handle_vote_request("A".to_string(), 5, (0, 0));
     match resp {
         RaftMessage::VoteResponse { granted, term, .. } => {
             assert!(granted);
@@ -304,7 +310,7 @@ fn vote_request_from_higher_term_clears_leader_id() {
     n.term = 1;
     n.leader_id = Some("A".to_string());
 
-    n.handle_vote_request("A".to_string(), 3);
+    n.handle_vote_request("A".to_string(), 3, (0, 0));
 
     assert!(n.leader_id.is_none());
     assert_eq!(n.term, 3);
@@ -754,7 +760,7 @@ fn update_last_seen_refreshes_peer() {
     n.peers[0].last_seen = old_time;
 
     // Receiving a vote request updates last_seen
-    n.handle_vote_request("B".to_string(), 1);
+    n.handle_vote_request("B".to_string(), 1, (0, 0));
 
     assert!(n.peers[0].last_seen > old_time);
 }
@@ -789,7 +795,7 @@ fn full_election_with_split_vote() {
         } = msg
             && to == "http://C:2"
         {
-            let resp = c.handle_vote_request(candidate_id, term);
+            let resp = c.handle_vote_request(candidate_id, term, (0, 0));
             if let RaftMessage::VoteResponse { term, granted, .. } = resp {
                 a.handle_vote_response("C".to_string(), term, granted);
             }
@@ -804,7 +810,7 @@ fn full_election_with_split_vote() {
         } = msg
             && to == "http://C:2"
         {
-            let resp = c.handle_vote_request(candidate_id, term);
+            let resp = c.handle_vote_request(candidate_id, term, (0, 0));
             if let RaftMessage::VoteResponse { term, granted, .. } = resp {
                 b.handle_vote_response("C".to_string(), term, granted);
             }
@@ -824,7 +830,7 @@ fn two_node_cluster_elects_leader() {
             candidate_id, term, ..
         } = msg
         {
-            let resp = b.handle_vote_request(candidate_id, term);
+            let resp = b.handle_vote_request(candidate_id, term, (0, 0));
             if let RaftMessage::VoteResponse { term, granted, .. } = resp {
                 a.handle_vote_response("B".to_string(), term, granted);
             }
@@ -858,7 +864,7 @@ fn leader_dies_new_leader_elected() {
         } = msg
             && to == "http://C:2"
         {
-            let resp = c.handle_vote_request(candidate_id, term);
+            let resp = c.handle_vote_request(candidate_id, term, (0, 0));
             if let RaftMessage::VoteResponse { term, granted, .. } = resp {
                 b.handle_vote_response("C".to_string(), term, granted);
             }
@@ -887,7 +893,7 @@ fn dead_node_rejoins_as_follower() {
         } = msg
             && to == "http://C:2"
         {
-            let resp = c.handle_vote_request(candidate_id, term);
+            let resp = c.handle_vote_request(candidate_id, term, (0, 0));
             if let RaftMessage::VoteResponse { term, granted, .. } = resp {
                 b.handle_vote_response("C".to_string(), term, granted);
             }
@@ -917,7 +923,7 @@ fn old_leader_steps_down_on_higher_term() {
     assert_eq!(a.term, 1);
 
     // A gets a vote request from B at term 5 (B had many failed elections)
-    let resp = a.handle_vote_request("B".to_string(), 5);
+    let resp = a.handle_vote_request("B".to_string(), 5, (0, 0));
 
     match resp {
         RaftMessage::VoteResponse { granted, .. } => assert!(granted),
@@ -945,7 +951,7 @@ fn five_node_cluster_tolerates_two_failures() {
                 "http://C:2" => ("C".to_string(), &mut c),
                 _ => continue, // D and E are "dead"
             };
-            let resp = voter.handle_vote_request(candidate_id, term);
+            let resp = voter.handle_vote_request(candidate_id, term, (0, 0));
             if let RaftMessage::VoteResponse { term, granted, .. } = resp {
                 a.handle_vote_response(voter_id, term, granted);
             }
@@ -1088,7 +1094,7 @@ fn leader_dies_then_new_leader_dies() {
         } = msg
             && to == "http://C:2"
         {
-            let resp = c.handle_vote_request(candidate_id, term);
+            let resp = c.handle_vote_request(candidate_id, term, (0, 0));
             if let RaftMessage::VoteResponse { term, granted, .. } = resp {
                 b.handle_vote_response("C".to_string(), term, granted);
             }
@@ -1142,7 +1148,7 @@ fn vote_request_at_exact_same_term() {
     let mut n = node("B", vec![peer("A", "A", 0), peer("C", "C", 2)]);
     n.term = 5;
     // Request at same term, haven't voted yet
-    let resp = n.handle_vote_request("A".to_string(), 5);
+    let resp = n.handle_vote_request("A".to_string(), 5, (0, 0));
     match resp {
         RaftMessage::VoteResponse { granted, .. } => assert!(granted),
         _ => panic!("Expected VoteResponse"),
@@ -1213,11 +1219,51 @@ fn peer_addr_format() {
 #[test]
 fn heartbeat_in_same_term_does_not_give_the_vote_back() {
     let (_, mut b, _) = three_nodes();
-    b.handle_vote_request("A".to_string(), 1);
+    b.handle_vote_request("A".to_string(), 1, (0, 0));
     b.handle_append_entries_request("A".to_string(), 1);
-    let resp = b.handle_vote_request("C".to_string(), 1);
+    let resp = b.handle_vote_request("C".to_string(), 1, (0, 0));
     assert!(matches!(
         resp,
         RaftMessage::VoteResponse { granted: false, .. }
     ));
+}
+
+#[test]
+fn node_with_older_data_does_not_get_the_vote() {
+    let (_, mut b, _) = three_nodes();
+    b.data_version = (2, 7);
+    let granted = |resp| matches!(resp, RaftMessage::VoteResponse { granted: true, .. });
+
+    assert!(!granted(b.handle_vote_request("A".to_string(), 3, (2, 6))));
+    assert!(!granted(b.handle_vote_request("A".to_string(), 4, (1, 99))));
+    assert!(granted(b.handle_vote_request("A".to_string(), 5, (2, 7))));
+}
+
+#[test]
+fn new_leader_marks_existing_data_as_newest() {
+    let (mut a, mut b, mut c) = three_nodes();
+    elect_leader_3(&mut a, &mut b, &mut c);
+    assert_eq!(a.data_version, (0, 0), "nothing to mark yet");
+
+    a.bump_data_version();
+    assert_eq!(a.data_version, (1, 1));
+    a.start_election();
+    a.handle_vote_response("B".to_string(), 2, true);
+    assert_eq!(a.data_version, (2, 2));
+}
+
+#[test]
+fn leader_steps_down_only_without_majority() {
+    let (mut a, mut b, mut c) = three_nodes();
+    elect_leader_3(&mut a, &mut b, &mut c);
+    let old = Instant::now() - Duration::from_secs(5);
+
+    a.peers[0].last_seen = old;
+    assert!(!a.step_down_without_quorum(Instant::now(), 3000));
+    assert!(is_leader(&a));
+
+    a.peers[1].last_seen = old;
+    assert!(a.step_down_without_quorum(Instant::now(), 3000));
+    assert!(is_follower(&a));
+    assert!(a.leader_id.is_none());
 }
