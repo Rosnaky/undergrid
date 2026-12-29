@@ -405,6 +405,12 @@ impl NodeAgent for NodeAgentService {
 
         let submit_job_res = {
             let mut state = self.state.write().await;
+            if !matches!(state.raft.role, Role::Leader) {
+                return Ok(Response::new(SubmitJobResponse {
+                    accepted: false,
+                    error: "Leader changed, submit again.".to_string(),
+                }));
+            }
             state.orchestrator.submit_job(job_spec)
         };
 

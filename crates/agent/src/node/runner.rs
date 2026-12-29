@@ -18,74 +18,56 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
         let s = state.read().await;
         s.raft.role.clone()
     };
-    let should_start_election = {
-        let s = state.read().await;
-        s.raft.should_start_election()
-    };
 
     if matches!(role, Role::Follower) || matches!(role, Role::Candidate) {
-        if should_start_election {
+        let election_msgs = {
+            let mut s = state.write().await;
+            if !s.raft.should_start_election() {
+                return;
+            }
+            tracing::info!(term = s.raft.term, "Starting election");
+            s.raft.start_election()
+        };
+
+        let mut vote_futures = vec![];
+        for msg in election_msgs {
+            if let RaftMessage::VoteRequest {
+                to,
+                candidate_id,
+                term,
+            } = msg
             {
-                let s = state.read().await;
-                tracing::info!(term = s.raft.term, "Starting election");
+                let pool = pool.clone();
+                let peer_node_id = {
+                    let s = state.read().await;
+                    s.raft
+                        .peers
+                        .iter()
+                        .find(|p| p.addr() == to)
+                        .map(|p| p.node_id.clone())
+                        .unwrap_or(to.clone())
+                };
+                vote_futures.push(tokio::spawn(async move {
+                    (
+                        peer_node_id,
+                        send_vote_request(&pool, &to, candidate_id, term).await,
+                    )
+                }));
             }
-            let election_msgs = {
-                let mut s = state.write().await;
-                s.raft.start_election()
-            };
+        }
 
-            let mut vote_futures = vec![];
-            for msg in election_msgs {
-                if let RaftMessage::VoteRequest {
-                    to,
-                    candidate_id,
-                    term,
-                } = msg
-                {
-                    let pool = pool.clone();
-                    let peer_node_id = {
-                        let s = state.read().await;
-                        s.raft
-                            .peers
-                            .iter()
-                            .find(|p| p.addr() == to)
-                            .map(|p| p.node_id.clone())
-                            .unwrap_or(to.clone())
-                    };
-                    vote_futures.push(tokio::spawn(async move {
-                        (
-                            peer_node_id,
-                            send_vote_request(&pool, &to, candidate_id, term).await,
-                        )
-                    }));
+        for handle in vote_futures {
+            match handle.await {
+                Ok((from, Ok(resp))) => {
+                    let mut s = state.write().await;
+                    // The next tick sends the heartbeats
+                    s.raft.handle_vote_response(from, resp.term, resp.granted);
                 }
-            }
-
-            for handle in vote_futures {
-                match handle.await {
-                    Ok((from, Ok(resp))) => {
-                        let mut s = state.write().await;
-                        let append_entries_msgs =
-                            s.raft.handle_vote_response(from, resp.term, resp.granted);
-                        drop(s);
-
-                        for append_entries_msg in append_entries_msgs {
-                            if let RaftMessage::AppendEntriesRequest {
-                                to,
-                                term,
-                                leader_id,
-                            } = append_entries_msg
-                            {
-                                let _ = send_append_entries(pool, &to, leader_id, term).await;
-                            }
-                        }
-                    }
-                    Ok((from, Err(e))) => {
-                        tracing::warn!(peer = %from, "Vote request failed: {}", e);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Vote task panicked: {}", e);
-                    }
+                Ok((from, Err(e))) => {
+                    tracing::warn!(peer = %from, "Vote request failed: {}", e);
+                }
+                Err(e) => {
+                    tracing::warn!("Vote task panicked: {}", e);
                 }
             }
         }
@@ -130,6 +112,10 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
         // Send heartbeat requests
         let heartbeat_msgs = {
             let s = state.read().await;
+            // A new term may have started since the check
+            if !matches!(s.raft.role, Role::Leader) {
+                return;
+            }
             s.raft
                 .peers
                 .iter()
@@ -169,22 +155,18 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
 
 pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
     let to_dispatch: Vec<(String, TaskSpec, String)> = {
-        {
-            let mut guard = state.write().await;
-            let s = &mut *guard;
+        let mut guard = state.write().await;
+        let s = &mut *guard;
 
-            if !matches!(s.raft.role, raft::Role::Leader) {
-                return;
-            }
-
-            // Remove nodes that left
-            let raft = &s.raft;
-            let is_alive = |id: &str| id == raft.node_id || raft.is_peer_by_node_id(id);
-            s.peer_resources.retain(|id, _| is_alive(id));
-            s.orchestrator.requeue_lost_tasks(is_alive);
+        if !matches!(s.raft.role, raft::Role::Leader) {
+            return;
         }
 
-        let s = state.read().await;
+        // Remove nodes that left
+        let raft = &s.raft;
+        let is_alive = |id: &str| id == raft.node_id || raft.is_peer_by_node_id(id);
+        s.peer_resources.retain(|id, _| is_alive(id));
+        s.orchestrator.requeue_lost_tasks(is_alive);
 
         let job_count = s.orchestrator.jobs.len();
         tracing::debug!(
@@ -223,15 +205,10 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
         let mut all_dispatches = Vec::new();
 
         let job_ids: Vec<String> = s.orchestrator.jobs.keys().cloned().collect();
-        drop(s);
-
-        {
-            let mut s = state.write().await;
-            for job_id in &job_ids {
-                let dispatches = s.orchestrator.schedule_ready_tasks(job_id, &nodes);
-                for (spec, node_id) in &dispatches {
-                    all_dispatches.push((job_id.clone(), spec.clone(), node_id.clone()));
-                }
+        for job_id in &job_ids {
+            let dispatches = s.orchestrator.schedule_ready_tasks(job_id, &nodes);
+            for (spec, node_id) in &dispatches {
+                all_dispatches.push((job_id.clone(), spec.clone(), node_id.clone()));
             }
         }
 
