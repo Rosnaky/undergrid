@@ -7,8 +7,9 @@ use mesh::undergrid::{
     AddPeerRequest, AddPeerResponse, AppendEntriesRequest, AppendEntriesResponse,
     DispatchTaskRequest, DispatchTaskResponse, GetJobStatusRequest, GetJobStatusResponse,
     HeartbeatRequest, HeartbeatResponse, NodeInfo, RegisterRequest, RegisterResponse,
-    RemovePeerRequest, RemovePeerResponse, ReportTaskResultRequest, ReportTaskResultResponse,
-    ResourceSnapshot, SubmitJobRequest, SubmitJobResponse, VoteRequest, VoteResponse,
+    RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest, ReplicateJobsResponse,
+    ReportTaskResultRequest, ReportTaskResultResponse, ResourceSnapshot, SubmitJobRequest,
+    SubmitJobResponse, VoteRequest, VoteResponse,
 };
 use runtime::{
     job::JobId,
@@ -94,10 +95,15 @@ pub async fn send_vote_request(
     addr: &str,
     candidate_id: String,
     term: u64,
+    data_version: raft::DataVersion,
 ) -> Result<VoteResponse, ClientError> {
     let mut client = pool.get(addr).await?;
 
-    let request = VoteRequest { term, candidate_id };
+    let request = VoteRequest {
+        term,
+        candidate_id,
+        data_version: Some(data_version.into()),
+    };
 
     raft_rpc(client.vote(request)).await
 }
@@ -113,6 +119,21 @@ pub async fn send_append_entries(
     let request = AppendEntriesRequest { term, leader_id };
 
     raft_rpc(client.append_entries(request)).await
+}
+
+pub async fn replicate_jobs(
+    pool: &ClientPool,
+    addr: &str,
+    request: ReplicateJobsRequest,
+) -> Result<ReplicateJobsResponse, ClientError> {
+    let mut client = pool.get(addr).await?;
+
+    let response = client
+        .replicate_jobs(request)
+        .await
+        .map_err(|e| ClientError::QueryError(e.to_string()))?;
+
+    Ok(response.into_inner())
 }
 
 pub async fn add_peer(

@@ -8,14 +8,14 @@ use mesh::undergrid::{
     AddPeerRequest, AddPeerResponse, AppendEntriesRequest, AppendEntriesResponse,
     DispatchTaskRequest, DispatchTaskResponse, GetJobStatusRequest, GetJobStatusResponse,
     HeartbeatRequest, HeartbeatResponse, NodeInfo, PingRequest, PingResponse, RegisterRequest,
-    RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReportTaskResultRequest,
-    ReportTaskResultResponse, ResourceSnapshot, SubmitJobRequest, SubmitJobResponse, VoteRequest,
-    VoteResponse, node_agent_server::NodeAgent,
+    RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest,
+    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, ResourceSnapshot,
+    SubmitJobRequest, SubmitJobResponse, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
 };
 use raft::{RaftMessage, Role};
 use runtime::{
     executor::Executor,
-    job::JobSpec,
+    job::{Job, JobSpec},
     task::{Task, TaskId, TaskOutput, TaskSpec},
 };
 use tokio::sync::RwLock;
@@ -24,9 +24,11 @@ use tonic::{Request, Response, Status};
 use crate::{
     client::{add_peer, client_pool::ClientPool, get_job_status, report_task_result, submit_job},
     node::state::NodeState,
+    orchestrator::task_key,
     system::SystemSnapshot,
 };
 
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPORT_ATTEMPTS: u32 = 30;
 const REPORT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -41,6 +43,13 @@ impl NodeAgentService {
             state,
             client_pool: ClientPool::new(),
         }
+    }
+}
+
+async fn forget_task(state: &RwLock<NodeState>, key: &str) {
+    let mut s = state.write().await;
+    if let Some(i) = s.running_tasks.iter().position(|k| k == key) {
+        s.running_tasks.swap_remove(i);
     }
 }
 
@@ -137,6 +146,12 @@ impl NodeAgent for NodeAgentService {
         );
 
         let mut s = self.state.write().await;
+        if matches!(s.raft.role, Role::Leader)
+            && s.orchestrator
+                .requeue_missing_tasks(&req.node_id, &req.running_tasks)
+        {
+            s.raft.bump_data_version();
+        }
         if let Some(resources) = req.resources {
             s.peer_resources
                 .insert(req.node_id.clone(), SystemSnapshot::from(resources));
@@ -158,7 +173,11 @@ impl NodeAgent for NodeAgentService {
         );
 
         let mut state = self.state.write().await;
-        let resp: RaftMessage = state.raft.handle_vote_request(req.candidate_id, req.term);
+        let resp: RaftMessage = state.raft.handle_vote_request(
+            req.candidate_id,
+            req.term,
+            req.data_version.map(Into::into).unwrap_or_default(),
+        );
 
         drop(state);
 
@@ -186,6 +205,7 @@ impl NodeAgent for NodeAgentService {
         let resp: RaftMessage = state
             .raft
             .handle_append_entries_request(req.leader_id, req.term);
+        let data_version = state.raft.data_version;
 
         drop(state);
 
@@ -199,9 +219,42 @@ impl NodeAgent for NodeAgentService {
                 node_id: from,
                 term,
                 success,
+                data_version: Some(data_version.into()),
             })),
             _ => Err(Status::internal("Unexpected raft message type")),
         }
+    }
+
+    async fn replicate_jobs(
+        &self,
+        request: Request<ReplicateJobsRequest>,
+    ) -> Result<Response<ReplicateJobsResponse>, Status> {
+        let req = request.into_inner();
+        let version = req.data_version.map(Into::into).unwrap_or_default();
+        let jobs = req
+            .jobs
+            .into_iter()
+            .map(Job::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Status::invalid_argument)?;
+
+        let mut state = self.state.write().await;
+        let from_leader = matches!(
+            state
+                .raft
+                .handle_append_entries_request(req.leader_id, req.term),
+            RaftMessage::AppendEntriesResponse { success: true, .. }
+        );
+        // Ignore older updates
+        if from_leader && version > state.raft.data_version {
+            state.orchestrator.restore(jobs);
+            state.raft.data_version = version;
+        }
+
+        Ok(Response::new(ReplicateJobsResponse {
+            term: state.raft.term,
+            data_version: Some(state.raft.data_version.into()),
+        }))
     }
 
     async fn add_peer(
@@ -280,6 +333,9 @@ impl NodeAgent for NodeAgentService {
 
         let pool = self.client_pool.clone();
 
+        let key = task_key(&job_id, &task_spec.id);
+        state.write().await.running_tasks.push(key.clone());
+
         tokio::spawn(async move {
             let executor = Executor::new();
             let result = executor.execute(&task_spec).await;
@@ -322,13 +378,17 @@ impl NodeAgent for NodeAgentService {
                     )
                     .await
                     {
-                        Ok(_) => return,
+                        Ok(_) => {
+                            forget_task(&state, &key).await;
+                            return;
+                        }
                         Err(e) => tracing::warn!("Reporting task {} failed: {}", task_spec.id, e),
                     }
                 }
                 tokio::time::sleep(REPORT_RETRY_DELAY).await;
             }
             tracing::error!("Gave up reporting task {}", task_spec.id);
+            forget_task(&state, &key).await;
         });
 
         Ok(Response::new(DispatchTaskResponse {
@@ -397,14 +457,40 @@ impl NodeAgent for NodeAgentService {
                     error: "Leader changed, submit again.".to_string(),
                 }));
             }
-            state.orchestrator.submit_job(job_spec)
+            state.orchestrator.submit_job(job_spec).map(|()| {
+                state.raft.bump_data_version();
+                state.raft.data_version
+            })
         };
 
-        if let Err(e) = submit_job_res {
-            return Ok(Response::new(SubmitJobResponse {
-                accepted: false,
-                error: e.to_string(),
-            }));
+        let version = match submit_job_res {
+            Ok(version) => version,
+            Err(e) => {
+                return Ok(Response::new(SubmitJobResponse {
+                    accepted: false,
+                    error: e.to_string(),
+                }));
+            }
+        };
+
+        // Wait until a majority has the job
+        let deadline = Instant::now() + COMMIT_TIMEOUT;
+        loop {
+            {
+                let s = self.state.read().await;
+                if !matches!(s.raft.role, Role::Leader) || Instant::now() > deadline {
+                    return Ok(Response::new(SubmitJobResponse {
+                        accepted: false,
+                        error: "A majority of nodes did not confirm the job. It may still run, \
+                                check its status before submitting it again."
+                            .to_string(),
+                    }));
+                }
+                if s.is_committed(version) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
         tracing::info!("Job {} submitted.", job_id);
@@ -444,6 +530,9 @@ impl NodeAgent for NodeAgentService {
 
         // Update task state and result
         let mut state = self.state.write().await;
+        if !matches!(state.raft.role, Role::Leader) {
+            return Err(Status::unavailable("Not the leader"));
+        }
         let _ = state
             .orchestrator
             .handle_task_result(&job_id, &task_id, success, task_output)
@@ -452,6 +541,7 @@ impl NodeAgent for NodeAgentService {
             });
 
         state.orchestrator.complete_job(&job_id);
+        state.raft.bump_data_version();
 
         tracing::info!(
             success = success,

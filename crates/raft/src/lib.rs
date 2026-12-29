@@ -37,6 +37,13 @@ impl Peer {
     }
 }
 
+/// Fields are compared in this order
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DataVersion {
+    pub term: u64,
+    pub index: u64,
+}
+
 pub struct RaftNode {
     // Persists
     pub term: u64,
@@ -47,6 +54,9 @@ pub struct RaftNode {
     pub node_id: String,
     pub peers: Vec<Peer>,
     pub leader_id: Option<String>,
+
+    /// Version of the latest replicated data
+    pub data_version: DataVersion,
 
     // Election
     pub election_timeout_ms: u64,
@@ -100,6 +110,7 @@ impl RaftNode {
             node_id,
             peers,
             leader_id: None,
+            data_version: DataVersion::default(),
             election_timeout_ms: rng.random_range(ELECTION_TIMEOUT_MS),
             last_heartbeat: Instant::now(),
             votes_received: HashSet::new(),
@@ -173,8 +184,7 @@ impl RaftNode {
 
         // Single node system
         if 1 >= self.quorum() {
-            self.role = Role::Leader;
-            self.leader_id = Some(self.node_id.clone());
+            self.become_leader();
             return vec![];
         }
 
@@ -196,6 +206,7 @@ impl RaftNode {
         &mut self,
         candidate_id: String,
         candidate_term: u64,
+        candidate_version: DataVersion,
     ) -> RaftMessage {
         self.update_last_seen(candidate_id.clone());
 
@@ -212,7 +223,10 @@ impl RaftNode {
             self.leader_id = None;
         }
 
-        if self.voted_for.is_none() || self.voted_for.as_ref() == Some(&candidate_id) {
+        // Only vote for nodes with up to date jobs
+        if candidate_version >= self.data_version
+            && (self.voted_for.is_none() || self.voted_for.as_ref() == Some(&candidate_id))
+        {
             self.voted_for = Some(candidate_id.clone());
             self.reset_election_timeout();
             self.last_heartbeat = Instant::now();
@@ -254,8 +268,7 @@ impl RaftNode {
 
         self.votes_received.insert(from_id.clone());
         if self.votes_received.len() >= self.quorum() {
-            self.role = Role::Leader;
-            self.leader_id = Some(self.node_id.clone());
+            self.become_leader();
 
             return self
                 .peers
@@ -322,11 +335,48 @@ impl RaftNode {
         let _ = success;
     }
 
+    pub fn bump_data_version(&mut self) {
+        self.data_version = DataVersion {
+            term: self.term,
+            index: self.data_version.index + 1,
+        };
+    }
+
+    /// Returns true if the leader lost the majority and stepped down
+    pub fn step_down_without_quorum(&mut self, now: Instant, timeout_ms: u64) -> bool {
+        let timeout = Duration::from_millis(timeout_ms);
+        let reachable = self
+            .peers
+            .iter()
+            .filter(|peer| now.duration_since(peer.last_seen) < timeout)
+            .count();
+        if reachable + 1 >= self.quorum() {
+            return false;
+        }
+        self.step_down_to_follower(self.term);
+        self.leader_id = None;
+        true
+    }
+
     pub fn quorum(&self) -> usize {
         self.peers.len().div_ceil(2) + 1
     }
 
     // Private functions
+
+    fn become_leader(&mut self) {
+        self.role = Role::Leader;
+        self.leader_id = Some(self.node_id.clone());
+        // Followers do not track each other
+        let now = Instant::now();
+        for peer in &mut self.peers {
+            peer.last_seen = now;
+        }
+        // Override data from older leaders
+        if self.data_version.index > 0 {
+            self.bump_data_version();
+        }
+    }
 
     fn step_down_to_follower(&mut self, term: u64) {
         self.role = Role::Follower;

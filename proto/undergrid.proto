@@ -118,6 +118,7 @@ message HeartbeatResponse {
 message VoteRequest {
     uint64 term = 1;
     string candidate_id = 2;
+    DataVersion data_version = 3;
 }
 
 message VoteResponse {
@@ -136,6 +137,42 @@ message AppendEntriesResponse {
     uint64 term = 1;
     bool success = 2;
     string node_id = 3;
+    DataVersion data_version = 4;
+}
+
+// Replicate Jobs
+
+message DataVersion {
+    uint64 term = 1;
+    uint64 index = 2;
+}
+
+message TaskSnapshot {
+    TaskSpec spec = 1;
+    JobStatus status = 2;
+    string node_id = 3;
+    uint64 elapsed_ms = 4;
+    string error = 5;
+}
+
+message JobSnapshot {
+    string job_id = 1;
+    JobStatus status = 2;
+    uint64 elapsed_ms = 3;
+    string error = 4;
+    repeated TaskSnapshot tasks = 5;
+}
+
+message ReplicateJobsRequest {
+    uint64 term = 1;
+    string leader_id = 2;
+    DataVersion data_version = 3;
+    repeated JobSnapshot jobs = 4;
+}
+
+message ReplicateJobsResponse {
+    uint64 term = 1;
+    DataVersion data_version = 2;
 }
 
 // Add Peer
@@ -216,6 +253,7 @@ service NodeAgent {
     rpc Heartbeat (HeartbeatRequest) returns (HeartbeatResponse);
     rpc Vote (VoteRequest) returns (VoteResponse);
     rpc AppendEntries (AppendEntriesRequest) returns (AppendEntriesResponse);
+    rpc ReplicateJobs (ReplicateJobsRequest) returns (ReplicateJobsResponse);
     rpc AddPeer (AddPeerRequest) returns (AddPeerResponse);
     rpc RemovePeer (RemovePeerRequest) returns (RemovePeerResponse);
     rpc SubmitJob (SubmitJobRequest) returns (SubmitJobResponse);
