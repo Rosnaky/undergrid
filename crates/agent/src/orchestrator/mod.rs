@@ -36,6 +36,33 @@ pub fn task_key(job_id: &str, task_id: &str) -> String {
     format!("{}/{}", job_id, task_id)
 }
 
+/// Try a node again after this time
+const FAILED_NODE_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_millis() as u64
+}
+
+fn app_spec(app: &App) -> TaskSpec {
+    TaskSpec {
+        id: app.id.clone(),
+        image: String::new(),
+        command: vec![],
+        env: HashMap::new(),
+        resources: ResourceRequirements {
+            memory_bytes: app.memory_bytes,
+            disk_bytes: app.disk_bytes,
+            cpu_cores: app.cpu_cores,
+            gpu: app.gpu,
+        },
+        depends_on: vec![],
+        kind: TaskKind::Batch {
+            timeout_s: Duration::ZERO,
+        },
+    }
+}
+
 pub struct Orchestrator {
     pub jobs: HashMap<JobId, Job>,
     pub apps: BTreeMap<String, App>,
@@ -218,10 +245,7 @@ impl Orchestrator {
         } else {
             let (node_id, created_ms) = match self.apps.get(&app.id) {
                 Some(old) => (old.node_id.clone(), old.created_ms),
-                None => {
-                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                    (String::new(), now.unwrap_or_default().as_millis() as u64)
-                }
+                None => (String::new(), now_ms()),
             };
             self.apps.insert(
                 app.id.clone(),
@@ -266,6 +290,10 @@ impl Orchestrator {
                 "The app changed during the move".to_string(),
             ));
         };
+        if req.failing && app.node_id != req.to_node_id {
+            app.failed_nodes.insert(req.from_node_id.clone(), now_ms());
+        }
+        app.failed_nodes.remove(&req.to_node_id);
         app.node_id = req.to_node_id.clone();
         Ok(())
     }
@@ -276,22 +304,7 @@ impl Orchestrator {
             .apps
             .values()
             .filter(|app| app.node_id.is_empty())
-            .map(|app| TaskSpec {
-                id: app.id.clone(),
-                image: String::new(),
-                command: vec![],
-                env: HashMap::new(),
-                resources: ResourceRequirements {
-                    memory_bytes: app.memory_bytes,
-                    disk_bytes: app.disk_bytes,
-                    cpu_cores: app.cpu_cores,
-                    gpu: app.gpu,
-                },
-                depends_on: vec![],
-                kind: TaskKind::Batch {
-                    timeout_s: Duration::ZERO,
-                },
-            })
+            .map(app_spec)
             .collect();
         if specs.is_empty() {
             return false;
@@ -308,6 +321,21 @@ impl Orchestrator {
             }
         }
         !assignments.is_empty()
+    }
+
+    /// Another node for an app that keeps failing on its current one
+    pub fn find_other_node(&self, app: &App, nodes: &[NodeResources]) -> Option<String> {
+        let failed_lately = |id: &str| {
+            let at = app.failed_nodes.get(id);
+            at.is_some_and(|at| now_ms().saturating_sub(*at) < FAILED_NODE_MS)
+        };
+        let nodes: Vec<NodeResources> = nodes
+            .iter()
+            .filter(|n| n.node_id != app.node_id && !failed_lately(&n.node_id))
+            .cloned()
+            .collect();
+        let (assignments, _) = self.scheduler.schedule(&[&app_spec(app)], &nodes).ok()?;
+        assignments.into_iter().next().map(|a| a.node_id)
     }
 
     /// Set a task that failed to dispatch back to pending

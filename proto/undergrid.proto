@@ -266,6 +266,8 @@ message App {
     bool running = 8;
     // Set by the leader, a removed app that is deployed again gets a new one
     uint64 created_ms = 9;
+    // Nodes it kept failing on, with the time in ms
+    map<string, uint64> failed_nodes = 10;
 }
 
 message ServiceReport {
@@ -283,6 +285,8 @@ message AppReport {
     string node_id = 2;
     repeated ServiceReport services = 3;
     string error = 4;
+    // Restarting did not help
+    bool failing = 5;
 }
 
 message DeployAppRequest {
@@ -365,6 +369,8 @@ message ReceiveAppResponse {}
 message MoveAppRequest {
     string app_id = 1;
     string hostname = 2;
+    // Because it kept failing on its node
+    bool failing = 3;
 }
 
 message MoveAppResponse {}
@@ -375,6 +381,7 @@ message AssignAppRequest {
     string to_node_id = 3;
     uint64 created_ms = 4;
     string deployment = 5;
+    bool failing = 6;
 }
 
 message AssignAppResponse {}

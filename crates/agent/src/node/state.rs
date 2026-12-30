@@ -23,9 +23,11 @@ pub struct NodeState {
     pub running_tasks: Vec<String>,
     pub app_reports: HashMap<String, AppReport>, // app_id -> latest report
     app_locks: HashMap<String, Arc<Mutex<()>>>,
-    pub synced: bool,                             // has the leader's jobs and apps
+    pub moving_apps: HashSet<String>, // being moved away from a node they fail on
+    pub refused_moves: HashMap<(String, String), std::time::Instant>, // app_id and node_id
+    pub synced: bool,                 // has the leader's jobs and apps
     pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
-    pub replicating: HashSet<String>,             // node_ids being updated
+    pub replicating: HashSet<String>, // node_ids being updated
     cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
@@ -51,6 +53,8 @@ impl NodeState {
             running_tasks: Vec::new(),
             app_reports: HashMap::new(),
             app_locks: HashMap::new(),
+            moving_apps: HashSet::new(),
+            refused_moves: HashMap::new(),
             synced: false,
             replicated: HashMap::new(),
             replicating: HashSet::new(),

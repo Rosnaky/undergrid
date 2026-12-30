@@ -747,6 +747,7 @@ fn app_is_only_assigned_if_it_did_not_change_during_the_move() {
         to_node_id: "B".to_string(),
         created_ms: o.apps["a"].created_ms,
         deployment: agent::apps::deployment(&o.apps["a"]),
+        failing: false,
     };
 
     let update = mesh::undergrid::App {
@@ -768,4 +769,33 @@ fn app_is_only_assigned_if_it_did_not_change_during_the_move() {
         ..request
     };
     assert!(o.assign_app(&older).is_err());
+}
+
+#[test]
+fn failing_app_does_not_return_to_a_node_it_failed_on() {
+    let mut o = Orchestrator::new(DrfScheduler);
+    o.deploy_app(app("a", false)).unwrap();
+    assert!(o.place_apps(&[app_node("A", 0)]));
+    let nodes = [app_node("A", 0), app_node("B", 0)];
+    assert_eq!(o.find_other_node(&o.apps["a"], &nodes[..1]), None);
+    let found = o.find_other_node(&o.apps["a"], &nodes);
+    assert_eq!(found, Some("B".to_string()));
+
+    let request = mesh::undergrid::AssignAppRequest {
+        app_id: "a".to_string(),
+        from_node_id: "A".to_string(),
+        to_node_id: "B".to_string(),
+        created_ms: o.apps["a"].created_ms,
+        deployment: agent::apps::deployment(&o.apps["a"]),
+        failing: true,
+    };
+    o.assign_app(&request).unwrap();
+    assert_eq!(o.find_other_node(&o.apps["a"], &nodes), None);
+
+    // It can try again the next day, or once it was updated
+    let mut later = o.apps["a"].clone();
+    *later.failed_nodes.get_mut("A").unwrap() -= 25 * 60 * 60 * 1000;
+    assert_eq!(o.find_other_node(&later, &nodes), found.map(|_| "A".into()));
+    o.deploy_app(app("a", false)).unwrap();
+    assert!(o.apps["a"].failed_nodes.is_empty());
 }

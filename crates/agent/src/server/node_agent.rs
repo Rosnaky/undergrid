@@ -860,6 +860,7 @@ impl NodeAgent for NodeAgentService {
             let back = AssignAppRequest {
                 from_node_id: req.to_node_id.clone(),
                 to_node_id: req.from_node_id.clone(),
+                failing: false,
                 ..req
             };
             return Err(match self.commit_apps(|o| o.assign_app(&back)).await? {

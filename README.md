@@ -106,6 +106,8 @@ Deploy again to update an app. This also pulls new images. `app stop`, `app star
 
 A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
 
+If an app does not recover within 10 minutes, it moves to another node with enough room, together with its data. All of its services stop during the move. It does not go back to a node where it failed within the last day, and stays where it is if there is no other node.
+
 ### Moving data
 Copy files into a volume, copy a volume to your machine, or move an app with all of its volumes to another node. The app stops while its data is copied and starts again afterwards.
 ```

@@ -2980,6 +2980,7 @@ volumes: {data: {}}
     let request = MoveAppRequest {
         app_id: "test".to_string(),
         hostname: nodes[new].node_id.clone(),
+        failing: false,
     };
     let refused = node.move_app(request.clone()).await.unwrap_err();
     assert!(refused.message().contains("older data"), "{}", refused);
@@ -3007,6 +3008,7 @@ volumes: {data: {}}
     let back = MoveAppRequest {
         app_id: "test".to_string(),
         hostname: nodes[old].node_id.clone(),
+        failing: false,
     };
     in_volume(&volume(new), "mkdir .undergrid-old");
     let broken = node.move_app(back.clone()).await.unwrap_err();
@@ -3135,6 +3137,7 @@ async fn app_is_not_assigned_to_a_node_that_left() {
         to_node_id: "gone".to_string(),
         created_ms: 1,
         deployment: agent::apps::deployment(&app),
+        failing: true,
     };
     let mut client = pool
         .get(&format!("http://127.0.0.1:{}", node.port))
@@ -3151,10 +3154,9 @@ async fn app_is_not_assigned_to_a_node_that_left() {
         drop(s);
         let error = client.assign_app(request.clone()).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(
-            node.state.read().await.orchestrator.apps["test"].node_id,
-            "A"
-        );
+        let s = node.state.read().await;
+        assert_eq!(s.orchestrator.apps["test"].node_id, "A");
+        assert!(s.orchestrator.apps["test"].failed_nodes.is_empty());
     }
     shutdown_node(node);
 }

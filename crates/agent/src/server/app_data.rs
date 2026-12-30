@@ -57,15 +57,21 @@ impl NodeAgentService {
 
     /// An app that this node runs
     async fn own_app(&self, id: &str) -> Result<(App, AppData), Status> {
+        let (app, data) = self.placed_app(id).await?;
+        // A stopped app that was moved never started here
+        if app.running && !data.is_deployed(&app) {
+            return Err(failed("The app has not started yet, check its status"));
+        }
+        Ok((app, data))
+    }
+
+    /// An app on this node that may never have started
+    async fn placed_app(&self, id: &str) -> Result<(App, AppData), Status> {
         let app = self.find_app(id).await?;
         if app.node_id != self.state.read().await.raft.node_id {
             return Err(failed("The app is on another node, try again"));
         }
         let data = self.app_data(id).await;
-        // A stopped app that was moved never started here
-        if app.running && !data.is_deployed(&app) {
-            return Err(failed("The app has not started yet, check its status"));
-        }
         Ok((app, data))
     }
 
@@ -136,7 +142,11 @@ impl NodeAgentService {
 
     pub(super) async fn move_app_away(&self, req: MoveAppRequest) -> Result<(), Status> {
         let _lock = self.lock_app(&req.app_id).await?;
-        let (app, data) = self.own_app(&req.app_id).await?;
+        let (app, data) = if req.failing {
+            self.placed_app(&req.app_id).await?
+        } else {
+            self.own_app(&req.app_id).await?
+        };
         let (target_id, addr) = {
             let s = self.state.read().await;
             if req.hostname == s.hostname || req.hostname == s.raft.node_id {
@@ -177,6 +187,7 @@ impl NodeAgentService {
             to_node_id: target_id,
             created_ms: app.created_ms,
             deployment: deployment(&app),
+            failing: req.failing,
         };
         let result = match data.mark_spare(&app) {
             Ok(()) => self.assign(assign).await,

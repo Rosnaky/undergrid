@@ -49,6 +49,43 @@ impl Restarts {
     }
 }
 
+/// Restarting does not help after this time, so the app should try another node
+const GIVE_UP: Duration = Duration::from_secs(600);
+
+/// A service that crashes in a loop also runs for a moment
+const STABLE: Duration = Duration::from_secs(120);
+
+/// Time in which an app was never stable
+struct Trouble {
+    deployment: String,
+    since: Instant,
+    last: Instant,
+}
+
+/// Returns whether to give up on running the app here
+fn track_trouble(
+    troubles: &mut HashMap<String, Trouble>,
+    id: &str,
+    deployment: &str,
+    is_broken: Option<bool>,
+) -> bool {
+    if troubles.get(id).is_some_and(|t| {
+        t.deployment != deployment || is_broken == Some(false) && t.last.elapsed() >= STABLE
+    }) {
+        troubles.remove(id);
+    }
+    if is_broken == Some(true) {
+        let now = Instant::now();
+        let trouble = troubles.entry(id.to_string()).or_insert(Trouble {
+            deployment: deployment.to_string(),
+            since: now,
+            last: now,
+        });
+        trouble.last = now;
+    }
+    (troubles.get(id)).is_some_and(|t| t.since.elapsed() >= GIVE_UP)
+}
+
 /// App and service name
 type ServiceKey = (String, String);
 
@@ -83,6 +120,8 @@ fn track_restarts(
 struct Update {
     services: Vec<ServiceReport>,
     restarted: Vec<String>,
+    /// Not known while it starts
+    is_broken: Option<bool>,
 }
 
 impl From<Vec<ServiceReport>> for Update {
@@ -90,6 +129,7 @@ impl From<Vec<ServiceReport>> for Update {
         Self {
             services,
             restarted: vec![],
+            is_broken: None,
         }
     }
 }
@@ -154,6 +194,7 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
     let mut busy: HashSet<String> = HashSet::new();
     let mut retries: HashMap<String, Retry> = HashMap::new();
     let mut restarts: HashMap<ServiceKey, Restarts> = HashMap::new();
+    let mut troubles: HashMap<String, Trouble> = HashMap::new();
     let mut tasks = JoinSet::new();
 
     loop {
@@ -170,6 +211,8 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             };
             busy.remove(&id);
             let removed = deployment.is_empty();
+            let is_broken = result.as_ref().map_or(Some(true), |u| u.is_broken);
+            let failing = !removed && track_trouble(&mut troubles, &id, &deployment, is_broken);
             let error = match &result {
                 Ok(_) => {
                     retries.remove(&id);
@@ -212,6 +255,7 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                     node_id,
                     services,
                     error,
+                    failing,
                 },
             );
         }
@@ -245,6 +289,9 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             let waiting = retries
                 .get(&id)
                 .is_some_and(|r| r.deployment == deployment && r.at > Instant::now());
+            if app.as_ref().is_none_or(|a| !a.running) {
+                troubles.remove(&id);
+            }
             if waiting || busy.contains(&id) {
                 continue;
             }
@@ -325,9 +372,13 @@ async fn update(
     if missing {
         tracing::info!(app = %id, "Starting app");
         compose.up(&config, false).await?;
-        return compose.services().await.map(Update::from);
+        return Ok(Update {
+            is_broken: Some(true),
+            ..compose.services().await?.into()
+        });
     }
 
+    let is_broken = is_broken(&services, &config.always_running);
     // Docker only restarts services that stop
     let unhealthy: Vec<String> = services
         .iter()
@@ -336,7 +387,10 @@ async fn update(
         .map(|s| s.name.clone())
         .collect();
     if unhealthy.is_empty() {
-        return Ok(services.into());
+        return Ok(Update {
+            is_broken,
+            ..services.into()
+        });
     }
     for name in &unhealthy {
         tracing::warn!(app = %id, service = %name, "Service is unhealthy, restarting it");
@@ -345,7 +399,20 @@ async fn update(
     Ok(Update {
         services: compose.services().await?,
         restarted: unhealthy,
+        is_broken,
     })
+}
+
+fn is_broken(services: &[ServiceReport], always_running: &[String]) -> Option<bool> {
+    let mut services = services.iter().filter(|s| always_running.contains(&s.name));
+    let is_bad = |s: &ServiceReport| s.state != "running" || s.health == "unhealthy";
+    if services.clone().any(is_bad) {
+        Some(true)
+    } else if services.any(|s| s.health == "starting") {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 #[cfg(test)]
@@ -357,6 +424,29 @@ mod tests {
         assert_eq!(retry_delay(1), Duration::from_secs(20));
         assert_eq!(retry_delay(3), Duration::from_secs(80));
         assert_eq!(retry_delay(100), MAX_RETRY_DELAY);
+    }
+
+    #[test]
+    fn app_fails_if_it_is_never_stable() {
+        let mut troubles = HashMap::new();
+        let mut track = |deployment: &str, is_broken, minutes: u64| {
+            for t in troubles.values_mut() {
+                let t: &mut Trouble = t;
+                t.since -= Duration::from_secs(minutes * 60);
+                t.last -= Duration::from_secs(minutes * 60);
+            }
+            track_trouble(&mut troubles, "app", deployment, is_broken)
+        };
+        assert!(!track("1", Some(true), 0));
+        // A moment without problems and starting do not count
+        assert!(!track("1", Some(false), 1));
+        assert!(!track("1", Some(true), 1));
+        assert!(!track("1", None, 5));
+        assert!(track("1", Some(true), 4));
+
+        assert!(!track("2", Some(true), 0));
+        assert!(!track("2", Some(false), 3));
+        assert!(!track("2", Some(true), 60));
     }
 
     #[test]
