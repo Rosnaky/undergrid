@@ -82,9 +82,9 @@ impl AppData {
     }
 
     pub async fn volume(&self, name: &str) -> Result<String, String> {
-        let mut volumes = self.volumes().await?;
-        volumes.remove(name).ok_or_else(|| {
-            let names: Vec<String> = volumes.into_keys().collect();
+        let volumes = self.volumes().await?;
+        volumes.get(name).cloned().ok_or_else(|| {
+            let names: Vec<&str> = volumes.keys().map(String::as_str).collect();
             format!("Unknown volume {}, the app has: {}", name, names.join(", "))
         })
     }
