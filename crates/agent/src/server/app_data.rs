@@ -66,7 +66,7 @@ impl NodeAgentService {
     }
 
     /// An app on this node that may never have started
-    async fn placed_app(&self, id: &str) -> Result<(App, AppData), Status> {
+    pub(super) async fn placed_app(&self, id: &str) -> Result<(App, AppData), Status> {
         let (app, data) = self.app_here(id).await?;
         if needs_restore(&self.state.read().await.apps_dir(), &app) {
             return Err(failed("The data of the app is still being brought back"));

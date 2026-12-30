@@ -150,6 +150,18 @@ impl Compose {
         )
     }
 
+    pub fn exec(&self, service: &str, command: &[String]) -> Command {
+        let mut cmd = self.command(Path::new("/"));
+        // It goes on without its client, so it needs a limit in the container
+        let limited = format!(
+            "command -v timeout > /dev/null && exec timeout {} \"$@\"; exec \"$@\"",
+            TIMEOUT.as_secs()
+        );
+        cmd.args(["exec", "-T", "--", service, "sh", "-c", &limited, "sh"])
+            .args(command);
+        cmd
+    }
+
     pub async fn logs(&self, service: &str) -> Result<String, String> {
         let mut args = vec!["logs", "--no-color", "--tail", "200", "--"];
         if !service.is_empty() {

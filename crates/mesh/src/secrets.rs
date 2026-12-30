@@ -29,6 +29,12 @@ pub fn seal(token: &Token, app_id: &str, data: &[u8]) -> Result<Vec<u8>, String>
     Ok([nonce.as_slice(), &sealed].concat())
 }
 
+/// Differs for each deployment, even of the same files
+pub fn deployment(sealed: &[u8]) -> String {
+    let nonce = sealed.iter().take(NONCE_LENGTH);
+    nonce.map(|b| format!("{:02x}", b)).collect()
+}
+
 pub fn open(token: &Token, app_id: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
     let error = || "Could not decrypt the app, was the cluster token changed?".to_string();
     let (nonce, msg) = sealed.split_at_checked(NONCE_LENGTH).ok_or_else(error)?;

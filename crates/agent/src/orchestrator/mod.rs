@@ -234,6 +234,16 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Update an app unless another version was deployed meanwhile
+    pub fn replace_app(&mut self, app: App, replaces: &str) -> Result<(), OrchestratorError> {
+        if self.apps.get(&app.id).map(deployment).as_deref() != Some(replaces) {
+            return Err(OrchestratorError::ValidationError(
+                "The app was changed meanwhile, load it again".to_string(),
+            ));
+        }
+        self.deploy_app(app)
+    }
+
     /// Add an app, or update it on the node it already runs on
     pub fn deploy_app(&mut self, app: App) -> Result<(), OrchestratorError> {
         let error = if !is_valid_app_id(&app.id) {

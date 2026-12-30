@@ -21,7 +21,7 @@ use crate::apps::{
 };
 
 /// Reads and writes volumes, since their files belong to the users of the containers
-const HELPER_IMAGE: &str = "alpine:3";
+pub const HELPER_IMAGE: &str = "alpine:3";
 
 /// Its files would be missing in every copy
 const CHECK: &str = r#"
@@ -114,6 +114,10 @@ impl AppData {
             .into_iter()
             .find(|(name, _)| !volumes.values().any(|v| v == name))
             .map(|(_, path)| path))
+    }
+
+    pub fn exec(&self, service: &str, command: &[String]) -> Command {
+        self.compose.exec(service, command)
     }
 
     pub async fn stop(&self) -> Result<(), String> {

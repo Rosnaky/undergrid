@@ -2694,6 +2694,7 @@ async fn app_is_deployed_restarted_and_removed() {
             bundle: make_bundle("test", compose),
             ..Default::default()
         }),
+        ..Default::default()
     };
 
     let outside = "services: {a: {image: 'alpine:latest', volumes: ['/etc:/x']}}";
@@ -2913,6 +2914,7 @@ volumes: {data: {}}
         // A slow disk delays the heartbeats, so the leader can change
         let request = DeployAppRequest {
             app: Some(app.clone()),
+            ..Default::default()
         };
         error = match client.deploy_app(request).await {
             Ok(response) => response.into_inner().error,
@@ -3318,8 +3320,9 @@ async fn nodes_with_jobs_of_different_clusters_do_not_join() {
 #[tokio::test(flavor = "multi_thread")]
 async fn app_comes_back_from_a_copy() {
     use mesh::undergrid::{
-        App, CopySource, DeployAppRequest, ForgetAppRequest, ForgetNodeRequest, GetAppsRequest,
-        RemoveAppRequest, RestoreAppRequest,
+        App, CopySource, DeployAppRequest, ForgetAppRequest, ForgetNodeRequest, GetAppFilesRequest,
+        GetAppVolumesRequest, GetAppsRequest, GetNodesRequest, RemoveAppRequest, RestoreAppRequest,
+        RunInAppRequest, run_in_app_request::Place,
     };
 
     let mut nodes = vec![
@@ -3391,7 +3394,10 @@ volumes: {data: {}}
         }
         panic!("Timed out");
     };
-    let deploy = DeployAppRequest { app: Some(app) };
+    let deploy = DeployAppRequest {
+        app: Some(app),
+        ..Default::default()
+    };
     let mut client = pool.get(&addr(0)).await.unwrap();
     let deployed = client.deploy_app(deploy.clone()).await.unwrap();
     assert_eq!(deployed.into_inner().error, "");
@@ -3438,6 +3444,74 @@ volumes: {data: {}}
     assert_eq!(shared.len(), 2);
     assert_eq!(shared[0], shared[1]);
     assert_eq!(web(old, "running"), container);
+
+    // Commands run in a service or with a volume, also from the other node
+    let mut other = pool.open(&addr(new)).unwrap();
+    let volumes = other.get_app_volumes(GetAppVolumesRequest {
+        app_id: "test".to_string(),
+    });
+    assert_eq!(volumes.await.unwrap().into_inner().volumes, ["data"]);
+    let mut run = async |place, script: &str| {
+        let request = RunInAppRequest {
+            app_id: "test".to_string(),
+            place: Some(place),
+            command: ["sh", "-c", script].map(String::from).to_vec(),
+            input: b"in".to_vec(),
+            with_python: false,
+        };
+        let response = other.run_in_app(request).await;
+        response
+            .map(|r| r.into_inner())
+            .map_err(|e| e.message().to_string())
+    };
+    let web_service = || Place::Service("web".to_string());
+    let data_volume = || Place::Volume("data".to_string());
+    let result = run(web_service(), "cat; cat /data/file; exit 3").await;
+    let result = result.unwrap();
+    assert_eq!((&result.stdout[..], result.exit_code), (&b"inone\n"[..], 3));
+    let result = run(data_volume(), "cat; cat file; stat -c %u file").await;
+    assert_eq!(result.unwrap().stdout, b"inone\n0\n");
+    for place in [web_service(), data_volume()] {
+        let result = run(place, "yes").await.unwrap();
+        assert!(result.truncated && result.stdout.len() > 1_000_000);
+    }
+    let left = std::process::Command::new("docker")
+        .args(["ps", "-q", "--filter"])
+        .arg(format!("volume={}", volume(old)))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(left.stdout).unwrap().lines().count(), 1);
+    let error = run(Place::Volume("other".to_string()), "ls").await;
+    assert!(error.unwrap_err().contains("Unknown volume"));
+    let lock = nodes[old].state.write().await.app_lock("test");
+    let lock = lock.lock_owned().await;
+    let waiting = run(data_volume(), "ls");
+    let result = tokio::time::timeout(Duration::from_secs(2), waiting).await;
+    assert!(result.is_err(), "Ran during a copy");
+    drop(lock);
+
+    // Settings that were changed meanwhile are not overwritten
+    let files = GetAppFilesRequest {
+        app_id: "test".to_string(),
+    };
+    let bundle = client.get_app_files(files).await.unwrap().into_inner();
+    assert_eq!(bundle.bundle, deploy.app.as_ref().unwrap().bundle);
+    let outdated = DeployAppRequest {
+        replaces: "other".to_string(),
+        ..deploy.clone()
+    };
+    let refused = client.deploy_app(outdated).await.unwrap().into_inner();
+    assert!(refused.error.contains("meanwhile"), "{}", refused.error);
+
+    // Every node knows the resources of all nodes and the leader
+    for i in [old, new] {
+        let mut client = pool.get(&addr(i)).await.unwrap();
+        let known = client.get_nodes(GetNodesRequest {}).await.unwrap();
+        let known = known.into_inner();
+        assert!(nodes.iter().any(|n| n.node_id == known.leader_id));
+        assert_eq!(known.nodes.len(), 2);
+        assert!(known.nodes.iter().all(|n| n.resources.is_some()));
+    }
 
     // The agent could stop while the app is paused
     std::process::Command::new("docker")

@@ -9,14 +9,17 @@ use mesh::undergrid::{
     AppendEntriesResponse, AssignAppRequest, AssignAppResponse, ChangeAppRequest,
     ChangeAppResponse, CopyInfo, DeleteCopyResponse, DeployAppRequest, DispatchTaskRequest,
     DispatchTaskResponse, ForgetAppRequest, ForgetNodeRequest, ForgetNodeResponse,
-    GetAppLogsRequest, GetAppLogsResponse, GetAppsRequest, GetAppsResponse, GetJobStatusRequest,
-    GetJobStatusResponse, GetNodesRequest, GetNodesResponse, HeartbeatRequest, HeartbeatResponse,
-    MoveAppRequest, MoveAppResponse, NextCopyRequest, NextCopyResponse, PingRequest, PingResponse,
+    GetAppFilesRequest, GetAppFilesResponse, GetAppLogsRequest, GetAppLogsResponse,
+    GetAppVolumesRequest, GetAppVolumesResponse, GetAppsRequest, GetAppsResponse,
+    GetJobStatusRequest, GetJobStatusResponse, GetJobsRequest, GetJobsResponse, GetNodesRequest,
+    GetNodesResponse, HeartbeatRequest, HeartbeatResponse, JobSnapshot, MoveAppRequest,
+    MoveAppResponse, NextCopyRequest, NextCopyResponse, PingRequest, PingResponse,
     PullVolumeRequest, PushVolumeResponse, ReceiveAppResponse, RegisterRequest, RegisterResponse,
     RemoveAppRequest, RemoveAppResponse, RemovePeerRequest, RemovePeerResponse,
     ReplicateJobsRequest, ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse,
-    RestoreAppRequest, SubmitJobRequest, SubmitJobResponse, UpdateNodeRequest, UpdateNodeResponse,
-    VolumeData, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
+    ResourceSnapshot, RestoreAppRequest, RunInAppRequest, RunInAppResponse, SubmitJobRequest,
+    SubmitJobResponse, UpdateNodeRequest, UpdateNodeResponse, VolumeData, VoteRequest,
+    VoteResponse, node_agent_server::NodeAgent,
 };
 use raft::{DataVersion, RaftMessage, Role};
 use runtime::{
@@ -47,6 +50,7 @@ use crate::{
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPORT_ATTEMPTS: u32 = 30;
 const REPORT_RETRY_DELAY: Duration = Duration::from_secs(1);
+const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 
 static UPDATING: Mutex<()> = Mutex::const_new(());
@@ -487,8 +491,34 @@ impl NodeAgent for NodeAgentService {
         _request: Request<GetNodesRequest>,
     ) -> Result<Response<GetNodesResponse>, Status> {
         // This node is the last one
-        let nodes = self.state.read().await.members();
-        Ok(Response::new(GetNodesResponse { nodes }))
+        let (mut nodes, mut known, leader_id) = {
+            let s = self.state.read().await;
+            let is_leader = matches!(s.raft.role, Role::Leader);
+            let own_id = is_leader.then(|| s.raft.node_id.clone());
+            (
+                s.members(),
+                s.peer_resources
+                    .iter()
+                    .filter(|_| is_leader)
+                    .map(|(id, r)| (id.clone(), ResourceSnapshot::from(r)))
+                    .collect::<HashMap<_, _>>(),
+                own_id.or(s.raft.leader_id.clone()).unwrap_or_default(),
+            )
+        };
+        // Nodes send their resources only to the leader
+        if let Ok(Some(mut leader)) = self.leader().await {
+            let request = leader.get_nodes(GetNodesRequest {});
+            if let Ok(Ok(response)) = tokio::time::timeout(LEADER_TIMEOUT, request).await {
+                let nodes = response.into_inner().nodes.into_iter();
+                known.extend(nodes.filter_map(|n| Some((n.node_id, n.resources?))));
+            }
+        }
+        for node in &mut nodes {
+            if node.resources.is_none() {
+                node.resources = known.remove(&node.node_id);
+            }
+        }
+        Ok(Response::new(GetNodesResponse { nodes, leader_id }))
     }
 
     async fn update_node(
@@ -791,7 +821,11 @@ impl NodeAgent for NodeAgentService {
                 error,
             }));
         }
-        self.change_apps(|o| o.deploy_app(app)).await
+        self.change_apps(|o| match req.replaces.as_str() {
+            "" => o.deploy_app(app),
+            replaces => o.replace_app(app, replaces),
+        })
+        .await
     }
 
     async fn change_app(
@@ -853,36 +887,59 @@ impl NodeAgent for NodeAgentService {
         request: Request<GetAppLogsRequest>,
     ) -> Result<Response<GetAppLogsResponse>, Status> {
         let req = request.into_inner();
-        let (addr, dir, port) = {
-            let s = self.state.read().await;
-            let app = s
-                .orchestrator
-                .apps
-                .get(&req.app_id)
-                .ok_or_else(|| Status::not_found("Unknown app"))?;
-            let addr = if app.node_id == s.raft.node_id {
-                None
-            } else {
-                Some(
-                    s.raft
-                        .get_peer_addr(&app.node_id)
-                        .ok_or_else(|| Status::unavailable("The node of this app is offline"))?,
-                )
-            };
-            (addr, s.apps_dir(), s.port)
-        };
-        if let Some(addr) = addr {
-            let mut node = self
-                .client_pool
-                .get(&addr)
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+        if let Some(mut node) = self.node_of_app(&req.app_id).await? {
             return node.get_app_logs(req).await;
         }
+        let (dir, port) = {
+            let s = self.state.read().await;
+            (s.apps_dir(), s.port)
+        };
         let logs = apps::logs(&dir, port, &req.app_id, &req.service)
             .await
             .map_err(Status::internal)?;
         Ok(Response::new(GetAppLogsResponse { logs }))
+    }
+
+    async fn get_app_files(
+        &self,
+        request: Request<GetAppFilesRequest>,
+    ) -> Result<Response<GetAppFilesResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut leader) = self.leader().await? {
+            return leader.get_app_files(req).await;
+        }
+        let bundle = self.find_app(&req.app_id).await?.bundle;
+        Ok(Response::new(GetAppFilesResponse { bundle }))
+    }
+
+    async fn get_app_volumes(
+        &self,
+        request: Request<GetAppVolumesRequest>,
+    ) -> Result<Response<GetAppVolumesResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut node) = self.node_of_app(&req.app_id).await? {
+            return node.get_app_volumes(req).await;
+        }
+        let volumes = self.app_data(&req.app_id).await.volumes().await;
+        Ok(Response::new(GetAppVolumesResponse {
+            volumes: volumes.map_err(Status::internal)?.into_keys().collect(),
+        }))
+    }
+
+    async fn run_in_app(
+        &self,
+        request: Request<RunInAppRequest>,
+    ) -> Result<Response<RunInAppResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut node) = self.node_of_app(&req.app_id).await? {
+            return node.run_in_app(req).await;
+        }
+        let service = self.clone();
+        // The container has to be removed even if the client is gone
+        tokio::spawn(async move { service.run(req).await })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map(Response::new)
     }
 
     async fn push_volume(
@@ -1086,6 +1143,20 @@ impl NodeAgent for NodeAgentService {
             .await
             .map_err(Status::internal)?;
         Ok(Response::new(DeleteCopyResponse {}))
+    }
+
+    async fn get_jobs(
+        &self,
+        request: Request<GetJobsRequest>,
+    ) -> Result<Response<GetJobsResponse>, Status> {
+        if let Some(mut leader) = self.leader().await? {
+            return leader.get_jobs(request.into_inner()).await;
+        }
+        let s = self.state.read().await;
+        let jobs = s.orchestrator.jobs.values().map(JobSnapshot::from);
+        Ok(Response::new(GetJobsResponse {
+            jobs: jobs.collect(),
+        }))
     }
 
     async fn get_job_status(
