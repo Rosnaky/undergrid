@@ -44,7 +44,7 @@ undergrid --node http://<NODE_IP>:7070 node list
 undergrid --node http://<NODE_IP>:7070 node update [hostname]
 ```
 
-Nodes are updated one after another, and running apps are not stopped. If a new version does not work, the node goes back to the old one and the remaining nodes are not updated. A node that is running a task refuses, so try again later.
+Nodes are updated one after another, and running apps are not stopped. If a new version does not work, the bootloader goes back to the old one and the remaining nodes are not updated. A node that is running a task refuses, so try again later.
 
 There are only releases for x86-64. On other machines, or to install your own changes, run `./install.sh` in the repository again. It keeps the options of the last install. Nodes from before this command existed also need that once.
 

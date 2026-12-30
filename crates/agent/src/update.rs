@@ -15,7 +15,7 @@ pub const VERSION: &str = match option_env!("UNDERGRID_VERSION") {
 const RELEASES: &str = "https://github.com/Rosnaky/undergrid/releases/latest/download";
 const TRIAL: Duration = Duration::from_secs(20);
 
-/// Folder with the versions, set by launcher.sh
+/// Folder with the versions, set by bootloader.sh
 pub fn bin_dir() -> Option<PathBuf> {
     std::env::var_os("UNDERGRID_BIN").map(PathBuf::from)
 }
@@ -62,7 +62,7 @@ pub async fn download(bin: &Path, releases: &str) -> Result<Option<String>, Stri
     Ok(Some(version))
 }
 
-/// Let the launcher use the downloaded version at the next start
+/// Let the bootloader use the downloaded version at the next start
 pub async fn install(bin: &Path) -> Result<(), String> {
     let next = bin.join("next");
     let _ = fs::remove_dir_all(&next).await;
@@ -71,7 +71,7 @@ pub async fn install(bin: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Keep a new version if it still answers after a while, otherwise the launcher goes back
+/// Keep a new version if it still answers after a while, otherwise the bootloader goes back
 pub async fn finish_trial(bin: &Path, pool: &ClientPool, addr: &str) {
     let trial = bin.join("trial");
     if !trial.exists() {
@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_goes_back_if_the_new_version_fails() {
+    fn bootloader_goes_back_if_the_new_version_fails() {
         let home = std::env::temp_dir().join(format!("undergrid-{}", uuid::Uuid::new_v4()));
         let bin = home.join(".undergrid/bin");
         let add = |dir: &str, version: &str| {
@@ -170,8 +170,11 @@ mod tests {
             );
         };
         let start = || {
-            let launcher = concat!(env!("CARGO_MANIFEST_DIR"), "/../../launcher.sh");
-            let output = Command::new(launcher).arg("x").env("HOME", &home).output();
+            let bootloader = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bootloader.sh");
+            let output = Command::new(bootloader)
+                .arg("x")
+                .env("HOME", &home)
+                .output();
             String::from_utf8(output.unwrap().stdout).unwrap()
         };
 

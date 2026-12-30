@@ -67,7 +67,7 @@ bin=$HOME/.undergrid/bin
 mkdir -p "$bin/current"
 rm -rf "$bin/next" "$bin/trial"
 install -m 755 target/release/agent target/release/cli "$bin/current"
-sudo install -m 755 launcher.sh /usr/local/bin/undergrid-agent
+sudo install -m 755 bootloader.sh /usr/local/bin/undergrid-agent
 sudo ln -sf "$bin/current/cli" /usr/local/bin/undergrid
 sudo tee "$service" > /dev/null << UNIT
 [Unit]
