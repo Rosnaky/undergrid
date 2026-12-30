@@ -3,3 +3,4 @@ pub mod undergrid {
 }
 pub mod auth;
 pub mod conversions;
+pub mod secrets;

@@ -6,7 +6,7 @@ Every machine on the network runs the same binary. Nodes find each other over [T
 ## Requirements
 ```
 rust
-docker
+docker (with docker compose)
 protobuf-compiler
 tailscale (to connect more than one machine)
 ```
@@ -79,6 +79,27 @@ Then check on it
 ```
 cargo run -p cli -- --node http://<NODE_IP>:<PORT> status <job_id>
 ```
+
+## Running an app
+An app is a `docker-compose.yml` that keeps running, like a website with its database. All of its containers run on one node. Add an `undergrid.toml` next to it
+```toml
+[app]
+id = "pineventory"
+cpu_cores = 1.0
+memory_bytes = 1073741824
+disk_bytes = 5368709120
+gpu = false
+files = ["deploy/backup.sh"]
+```
+
+`files` lists the files and folders that the containers mount. They are sent to the node together with `docker-compose.yml` and `.env`, encrypted with the cluster token. Keep data in named volumes, other folders of the machine cannot be mounted. Images have to be in a registry, nodes do not build them.
+```
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> app deploy path/to/folder
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> app status
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> app logs <app> [service]
+```
+
+Deploy again to update an app. This also pulls new images. `app stop`, `app start` and `app remove` do what they say, and the volumes stay on the node. An app also stays on its node when that node goes offline, since its data is there.
 
 ## Architecture
 Nodes talk to each other over gRPC, with the message and service definitions in `proto/undergrid.proto`.

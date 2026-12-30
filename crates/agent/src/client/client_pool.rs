@@ -12,7 +12,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::client::client_error::ClientError;
 
-type Client = NodeAgentClient<InterceptedService<Channel, AddToken>>;
+pub type Client = NodeAgentClient<InterceptedService<Channel, AddToken>>;
 
 #[derive(Clone)]
 pub struct ClientPool {
@@ -26,6 +26,10 @@ impl ClientPool {
             token,
             cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn token(&self) -> &Token {
+        &self.token
     }
 
     pub async fn get(&self, addr: &str) -> Result<Client, ClientError> {

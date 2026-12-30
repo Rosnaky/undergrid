@@ -1,13 +1,14 @@
 pub mod orchestrator_error;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
+use mesh::undergrid::{App, AppAction};
 use runtime::{
     job::{Job, JobId, JobSpec, JobState},
-    task::{TaskId, TaskOutput, TaskSpec, TaskState},
+    task::{ResourceRequirements, TaskId, TaskKind, TaskOutput, TaskSpec, TaskState},
 };
 use scheduler::{NodeResources, Scheduler};
 
@@ -19,12 +20,25 @@ const MAX_FINISHED_JOBS: usize = 100;
 /// Time for a dispatched task to show up in heartbeats
 const MISSING_TASK_GRACE: Duration = Duration::from_secs(10);
 
+/// Every node keeps all bundles in memory
+const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
+
+/// The ID is used in paths and Docker names
+pub fn is_valid_app_id(id: &str) -> bool {
+    (1..=40).contains(&id.len())
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 pub fn task_key(job_id: &str, task_id: &str) -> String {
     format!("{}/{}", job_id, task_id)
 }
 
 pub struct Orchestrator {
     pub jobs: HashMap<JobId, Job>,
+    pub apps: BTreeMap<String, App>,
     /// Oldest first
     finished: VecDeque<JobId>,
     /// Why the ready tasks of a job are not running
@@ -36,6 +50,7 @@ impl Orchestrator {
     pub fn new<S: Scheduler + Send + Sync + 'static>(scheduler: S) -> Self {
         Self {
             jobs: HashMap::new(),
+            apps: BTreeMap::new(),
             finished: VecDeque::new(),
             waiting: HashMap::new(),
             scheduler: Box::new(scheduler),
@@ -192,6 +207,90 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Add an app, or update it on the node it already runs on
+    pub fn deploy_app(&mut self, app: App) -> Result<(), OrchestratorError> {
+        let error = if !is_valid_app_id(&app.id) {
+            "The app ID can only have lowercase letters, digits and dashes"
+        } else if app.cpu_cores.is_nan() || app.cpu_cores <= 0.0 || app.memory_bytes == 0 {
+            "cpu_cores and memory_bytes must be above 0"
+        } else if app.bundle.len() > MAX_BUNDLE_BYTES {
+            "The files of an app must be smaller than 1 MiB"
+        } else {
+            let node_id = self
+                .apps
+                .get(&app.id)
+                .map(|old| old.node_id.clone())
+                .unwrap_or_default();
+            self.apps.insert(
+                app.id.clone(),
+                App {
+                    node_id,
+                    running: true,
+                    ..app
+                },
+            );
+            return Ok(());
+        };
+        Err(OrchestratorError::ValidationError(error.to_string()))
+    }
+
+    pub fn change_app(&mut self, id: &str, action: AppAction) -> Result<(), OrchestratorError> {
+        let Some(app) = self.apps.get_mut(id) else {
+            return Err(OrchestratorError::ValidationError(format!(
+                "Unknown app {}",
+                id
+            )));
+        };
+        match action {
+            AppAction::Start => app.running = true,
+            AppAction::Stop => app.running = false,
+            AppAction::Remove => {
+                self.apps.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Give new apps a node. They stay there, since their data is there
+    pub fn place_apps(&mut self, nodes: &[NodeResources]) -> bool {
+        let specs: Vec<TaskSpec> = self
+            .apps
+            .values()
+            .filter(|app| app.node_id.is_empty())
+            .map(|app| TaskSpec {
+                id: app.id.clone(),
+                image: String::new(),
+                command: vec![],
+                env: HashMap::new(),
+                resources: ResourceRequirements {
+                    memory_bytes: app.memory_bytes,
+                    disk_bytes: app.disk_bytes,
+                    cpu_cores: app.cpu_cores,
+                    gpu: app.gpu,
+                },
+                depends_on: vec![],
+                kind: TaskKind::Batch {
+                    timeout_s: Duration::ZERO,
+                },
+            })
+            .collect();
+        if specs.is_empty() {
+            return false;
+        }
+
+        let (assignments, _) = self
+            .scheduler
+            .schedule(&specs.iter().collect::<Vec<_>>(), nodes)
+            .unwrap_or_default();
+        for assignment in &assignments {
+            if let Some(app) = self.apps.get_mut(&assignment.task_id) {
+                tracing::info!(app = %app.id, node = %assignment.node_id, "App placed");
+                app.node_id = assignment.node_id.clone();
+            }
+        }
+        !assignments.is_empty()
+    }
+
     /// Set a task that failed to dispatch back to pending
     pub fn requeue_task(&mut self, job_id: &str, task_id: &str) {
         if let Some(task) = self
@@ -204,8 +303,9 @@ impl Orchestrator {
         }
     }
 
-    /// Replace jobs with the leader's copy
-    pub fn restore(&mut self, jobs: Vec<Job>) {
+    /// Replace jobs and apps with the leader's copy
+    pub fn restore(&mut self, jobs: Vec<Job>, apps: Vec<App>) {
+        self.apps = apps.into_iter().map(|a| (a.id.clone(), a)).collect();
         self.finished = jobs
             .iter()
             .filter(|j| {
@@ -231,6 +331,13 @@ impl Orchestrator {
                 node.1 = node.1.saturating_add(task.spec.resources.memory_bytes);
                 node.2 = node.2.saturating_add(task.spec.resources.disk_bytes);
             }
+        }
+        // Stopped apps can start at any time
+        for app in self.apps.values() {
+            let node = reserved.entry(&app.node_id).or_default();
+            node.0 += app.cpu_cores;
+            node.1 = node.1.saturating_add(app.memory_bytes);
+            node.2 = node.2.saturating_add(app.disk_bytes);
         }
         reserved
     }

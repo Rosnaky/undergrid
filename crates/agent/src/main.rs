@@ -5,6 +5,7 @@ use std::{
 };
 
 use agent::{
+    apps::run_apps,
     client::{client_pool::ClientPool, send_heartbeat},
     config::NodeConfig,
     defines::MAX_MESSAGE_BYTES,
@@ -146,7 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tonic::transport::Server::builder()
             .add_service(InterceptedService::new(
                 NodeAgentServer::new(service).max_decoding_message_size(MAX_MESSAGE_BYTES),
-                CheckToken(token),
+                CheckToken(token.clone()),
             ))
             .serve(addr),
     );
@@ -161,6 +162,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         poll_tailnet(Arc::clone(&state), Arc::clone(&client_pool));
     }
     state.write().await.raft.last_heartbeat = Instant::now();
+
+    tokio::spawn(run_apps(Arc::clone(&state), token));
 
     // Run raft separately so that dispatches do not block it
     let raft_state = Arc::clone(&state);

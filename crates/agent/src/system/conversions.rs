@@ -11,6 +11,7 @@ impl From<&SystemSnapshot> for ResourceSnapshot {
             memory_available_bytes: s.memory.memory_available_bytes,
             disk_total_bytes: s.disk.disk_total_bytes,
             disk_available_bytes: s.disk.disk_available_bytes,
+            gpu: s.gpu,
         }
     }
 }
@@ -30,7 +31,7 @@ impl From<ResourceSnapshot> for SystemSnapshot {
                 disk_total_bytes: r.disk_total_bytes,
                 disk_available_bytes: r.disk_available_bytes,
             },
-            gpu: None,
+            gpu: r.gpu,
             hostname: String::new(),
         }
     }

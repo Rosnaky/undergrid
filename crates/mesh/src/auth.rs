@@ -37,6 +37,10 @@ impl Token {
         })?;
         Self::new(&token)
     }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_encoded_bytes()
+    }
 }
 
 /// Adds the token to outgoing requests

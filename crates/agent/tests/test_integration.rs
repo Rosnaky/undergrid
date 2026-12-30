@@ -161,7 +161,7 @@ async fn set_fake_resources(state: &Arc<RwLock<NodeState>>) {
             disk_total_bytes: 100_000_000,
             disk_available_bytes: 80_000_000,
         },
-        gpu: None,
+        gpu: false,
         hostname: "0.0.0.0".to_string(),
     };
     s.last_snapshot = Some(snapshot.clone());
@@ -2625,4 +2625,194 @@ async fn a_dead_node_can_be_removed_by_the_user() {
     assert!(matches!(get_role(&a.state).await, raft::Role::Leader));
 
     shutdown_node(a);
+}
+
+fn make_bundle(app_id: &str, compose: &str) -> Vec<u8> {
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("compose.yaml"), compose).unwrap();
+    std::fs::write(dir.join(".env"), "GREETING=hello").unwrap();
+    let tar = std::process::Command::new("tar")
+        .args(["-czf", "-", "compose.yaml", ".env"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    mesh::secrets::seal(&test_token(), app_id, &tar.stdout).unwrap()
+}
+
+/// Polls the status of the only app
+async fn wait_for_app(
+    client: &mut agent::client::client_pool::Client,
+    done: impl Fn(&mesh::undergrid::AppStatus) -> bool,
+) -> bool {
+    for _ in 0..60 {
+        let apps = client.get_apps(mesh::undergrid::GetAppsRequest {}).await;
+        if let Ok(apps) = apps
+            && apps.into_inner().apps.first().is_some_and(&done)
+        {
+            return true;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
+
+// Needs Docker
+#[tokio::test]
+async fn app_is_deployed_restarted_and_removed() {
+    use mesh::undergrid::{
+        App, AppAction, ChangeAppRequest, DeployAppRequest, GetAppLogsRequest, GetAppsRequest,
+    };
+
+    let node = start_node("A", allocate_port()).await;
+    let dir = temp_dir();
+    node.state.write().await.load(&dir).unwrap();
+    set_fake_resources(&node.state).await;
+    let pool = ClientPool::new(test_token());
+    let (state, tick_pool) = (node.state.clone(), pool.clone());
+    let ticks = tokio::spawn(async move {
+        loop {
+            agent::node::runner::handle_raft_tick(&state, &tick_pool).await;
+            agent::node::runner::handle_orchestrator_tick(&state, &tick_pool).await;
+            sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let apps = tokio::spawn(agent::apps::run_apps(node.state.clone(), test_token()));
+    sleep(Duration::from_millis(1500)).await;
+
+    let mut client = pool
+        .get(&format!("http://127.0.0.1:{}", node.port))
+        .await
+        .unwrap();
+    let app = |compose: &str| DeployAppRequest {
+        app: Some(App {
+            id: "test".to_string(),
+            cpu_cores: 0.1,
+            memory_bytes: 1000,
+            disk_bytes: 1000,
+            bundle: make_bundle("test", compose),
+            ..Default::default()
+        }),
+    };
+
+    let outside = "services: {a: {image: 'alpine:latest', volumes: ['/etc:/x']}}";
+    let rejected = client.deploy_app(app(outside)).await.unwrap().into_inner();
+    assert!(rejected.error.contains("mounts /etc"), "{}", rejected.error);
+
+    let compose = "
+services:
+  once:
+    image: alpine:latest
+    command: [echo, '${GREETING}']
+  web:
+    image: alpine:latest
+    init: true
+    command: [sleep, '1000']
+    restart: always
+    depends_on: {once: {condition: service_completed_successfully}}
+";
+    let deployed = client.deploy_app(app(compose)).await.unwrap().into_inner();
+    assert!(deployed.accepted, "{}", deployed.error);
+    let web_runs = |s: &mesh::undergrid::AppStatus| {
+        s.report.as_ref().is_some_and(|r| {
+            r.services
+                .iter()
+                .any(|s| s.name == "web" && s.state == "running")
+        })
+    };
+    assert!(wait_for_app(&mut client, web_runs).await);
+
+    let logs = client
+        .get_app_logs(GetAppLogsRequest {
+            app_id: "test".to_string(),
+            service: "once".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .logs;
+    assert!(logs.contains("hello"), "{}", logs);
+
+    let project = format!("undergrid-{}-test", node.port);
+    let containers = || {
+        let output = std::process::Command::new("docker")
+            .args(["ps", "-q", "--filter"])
+            .arg(format!("label=com.docker.compose.project={}", project))
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    std::process::Command::new("docker")
+        .args(["kill", containers().trim()])
+        .output()
+        .unwrap();
+    assert!(containers().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while containers().is_empty() && Instant::now() < deadline {
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(!containers().is_empty(), "Killed service was not restarted");
+
+    let change = ChangeAppRequest {
+        app_id: "test".to_string(),
+        action: AppAction::Remove as i32,
+    };
+    assert!(
+        client
+            .change_app(change)
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Deleted after the containers
+    let marker = dir.join(format!("apps-{}/test.deployed", node.port));
+    while marker.exists() && Instant::now() < deadline {
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(!marker.exists());
+    assert!(containers().is_empty());
+    let apps_left = client.get_apps(GetAppsRequest {}).await.unwrap();
+    assert!(apps_left.into_inner().apps.is_empty());
+
+    apps.abort();
+    ticks.abort();
+    shutdown_node(node);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn follower_is_synced_once_it_has_the_leaders_version() {
+    let leader = start_node("A", allocate_port()).await;
+    let follower = start_node("B", allocate_port()).await;
+    let pool = ClientPool::new(test_token());
+    wire_peers(&[&leader, &follower]).await;
+    let addr = format!("http://127.0.0.1:{}", follower.port);
+    let newer = raft::DataVersion { term: 1, index: 5 };
+
+    agent::client::send_append_entries(&pool, &addr, "A".to_string(), 1, newer)
+        .await
+        .unwrap();
+    // Its apps may have moved to another node
+    assert!(!follower.state.read().await.synced);
+
+    let mut request = leader.state.read().await.jobs_request();
+    request.term = 1;
+    request.data_version = Some(newer.into());
+    request.apps = vec![mesh::undergrid::App {
+        id: "web".to_string(),
+        ..Default::default()
+    }];
+    agent::client::replicate_jobs(&pool, &addr, request)
+        .await
+        .unwrap();
+    let s = follower.state.read().await;
+    assert!(s.synced);
+    assert!(s.orchestrator.apps.contains_key("web"));
+    drop(s);
+
+    shutdown_node(leader);
+    shutdown_node(follower);
 }

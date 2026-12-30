@@ -11,6 +11,7 @@ message ResourceSnapshot {
     uint64 memory_available_bytes = 4;
     uint64 disk_total_bytes = 5;
     uint64 disk_available_bytes = 6;
+    bool gpu = 7;
 }
 
 message NodeInfo {
@@ -105,6 +106,7 @@ message HeartbeatRequest {
     string node_id = 1;
     ResourceSnapshot resources = 2;
     repeated string running_tasks = 3;
+    repeated AppReport apps = 4;
 }
 
 message HeartbeatResponse {
@@ -129,6 +131,7 @@ message VoteResponse {
 message AppendEntriesRequest {
     uint64 term = 1;
     string leader_id = 2;
+    DataVersion data_version = 3;
 }
 
 message AppendEntriesResponse {
@@ -166,6 +169,7 @@ message ReplicateJobsRequest {
     string leader_id = 2;
     DataVersion data_version = 3;
     repeated JobSnapshot jobs = 4;
+    repeated App apps = 5;
 }
 
 message ReplicateJobsResponse {
@@ -243,6 +247,79 @@ message ReportTaskResultResponse {
     bool acknowledged = 1;
 }
 
+// Apps
+
+message App {
+    string id = 1;
+    double cpu_cores = 2;
+    uint64 memory_bytes = 3;
+    uint64 disk_bytes = 4;
+    bool gpu = 5;
+    // Encrypted compose project
+    bytes bundle = 6;
+    // Empty until a node has room
+    string node_id = 7;
+    bool running = 8;
+}
+
+message ServiceReport {
+    string name = 1;
+    string state = 2;
+    string health = 3;
+    int32 exit_code = 4;
+}
+
+// What the node of an app sees
+message AppReport {
+    string app_id = 1;
+    string node_id = 2;
+    repeated ServiceReport services = 3;
+    string error = 4;
+}
+
+message DeployAppRequest {
+    App app = 1;
+}
+
+enum AppAction {
+    START = 0;
+    STOP = 1;
+    REMOVE = 2;
+}
+
+message ChangeAppRequest {
+    string app_id = 1;
+    AppAction action = 2;
+}
+
+message ChangeAppResponse {
+    bool accepted = 1;
+    string error = 2;
+}
+
+message GetAppsRequest {}
+
+message AppStatus {
+    App app = 1;
+    string hostname = 2;
+    bool online = 3;
+    AppReport report = 4;
+}
+
+message GetAppsResponse {
+    repeated AppStatus apps = 1;
+}
+
+message GetAppLogsRequest {
+    string app_id = 1;
+    // All services if empty
+    string service = 2;
+}
+
+message GetAppLogsResponse {
+    string logs = 1;
+}
+
 // Get Job Status
 
 message GetJobStatusRequest {
@@ -270,4 +347,8 @@ service NodeAgent {
     rpc DispatchTask (DispatchTaskRequest) returns (DispatchTaskResponse);
     rpc ReportTaskResult (ReportTaskResultRequest) returns (ReportTaskResultResponse);
     rpc GetJobStatus (GetJobStatusRequest) returns (GetJobStatusResponse);
+    rpc DeployApp (DeployAppRequest) returns (ChangeAppResponse);
+    rpc ChangeApp (ChangeAppRequest) returns (ChangeAppResponse);
+    rpc GetApps (GetAppsRequest) returns (GetAppsResponse);
+    rpc GetAppLogs (GetAppLogsRequest) returns (GetAppLogsResponse);
 }

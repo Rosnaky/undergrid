@@ -1,7 +1,7 @@
 pub mod conversions;
 pub mod system_error;
 
-use std::fs;
+use std::{fs, process::Command, sync::OnceLock};
 
 use crate::system::system_error::SystemError;
 
@@ -24,18 +24,11 @@ pub struct DiskInfo {
 }
 
 #[derive(Debug, Clone)]
-pub struct GpuInfo {
-    pub gpu_freq_mhz: f64,
-    pub memory_total_bytes: u64,
-    pub memory_available_bytes: u64,
-}
-
-#[derive(Debug, Clone)]
 pub struct SystemSnapshot {
     pub cpu: CpuInfo,
     pub disk: DiskInfo,
     pub memory: MemoryInfo,
-    pub gpu: Option<GpuInfo>,
+    pub gpu: bool,
     pub hostname: String,
 }
 
@@ -50,7 +43,7 @@ impl SystemSnapshot {
             cpu,
             memory,
             disk,
-            gpu: None,
+            gpu: Self::has_gpu(),
             hostname,
         })
     }
@@ -72,6 +65,17 @@ impl SystemSnapshot {
             self.disk.disk_total_bytes / 1_073_741_824
         );
         println!("╚══════════════════════════════════════╝");
+    }
+
+    /// Only checked once since nvidia-smi is slow
+    fn has_gpu() -> bool {
+        static GPU: OnceLock<bool> = OnceLock::new();
+        *GPU.get_or_init(|| {
+            Command::new("nvidia-smi")
+                .arg("-L")
+                .output()
+                .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+        })
     }
 
     fn read_cpu() -> Result<CpuInfo, SystemError> {

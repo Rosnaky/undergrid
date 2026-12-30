@@ -5,15 +5,16 @@ use std::{
 };
 
 use mesh::undergrid::{
-    AddPeerRequest, AddPeerResponse, AppendEntriesRequest, AppendEntriesResponse,
+    AddPeerRequest, AddPeerResponse, App, AppAction, AppStatus, AppendEntriesRequest,
+    AppendEntriesResponse, ChangeAppRequest, ChangeAppResponse, DeployAppRequest,
     DispatchTaskRequest, DispatchTaskResponse, ForgetNodeRequest, ForgetNodeResponse,
-    GetJobStatusRequest, GetJobStatusResponse, HeartbeatRequest, HeartbeatResponse, NodeInfo,
-    PingRequest, PingResponse, RegisterRequest, RegisterResponse, RemovePeerRequest,
-    RemovePeerResponse, ReplicateJobsRequest, ReplicateJobsResponse, ReportTaskResultRequest,
-    ReportTaskResultResponse, ResourceSnapshot, SubmitJobRequest, SubmitJobResponse, VoteRequest,
-    VoteResponse, node_agent_server::NodeAgent,
+    GetAppLogsRequest, GetAppLogsResponse, GetAppsRequest, GetAppsResponse, GetJobStatusRequest,
+    GetJobStatusResponse, HeartbeatRequest, HeartbeatResponse, NodeInfo, PingRequest, PingResponse,
+    RegisterRequest, RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest,
+    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, ResourceSnapshot,
+    SubmitJobRequest, SubmitJobResponse, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
 };
-use raft::{RaftMessage, Role};
+use raft::{DataVersion, RaftMessage, Role};
 use runtime::{
     executor::Executor,
     job::{Job, JobSpec},
@@ -23,12 +24,14 @@ use tokio::sync::RwLock;
 use tonic::{Request, Response, Status};
 
 use crate::{
+    apps,
     client::{
-        add_peer, client_pool::ClientPool, get_job_status, ping, remove_peer, report_task_result,
-        submit_job,
+        add_peer,
+        client_pool::{Client, ClientPool},
+        get_job_status, ping, remove_peer, report_task_result, submit_job,
     },
     node::state::NodeState,
-    orchestrator::task_key,
+    orchestrator::{Orchestrator, orchestrator_error::OrchestratorError, task_key},
     system::SystemSnapshot,
 };
 
@@ -44,6 +47,73 @@ pub struct NodeAgentService {
 impl NodeAgentService {
     pub fn new(state: Arc<RwLock<NodeState>>, client_pool: ClientPool) -> Self {
         Self { state, client_pool }
+    }
+
+    /// Wait until a majority has this version
+    async fn wait_until_committed(&self, version: DataVersion) -> bool {
+        let deadline = Instant::now() + COMMIT_TIMEOUT;
+        loop {
+            {
+                let s = self.state.read().await;
+                if !matches!(s.raft.role, Role::Leader) || Instant::now() > deadline {
+                    return false;
+                }
+                if s.is_committed(version) {
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Client for the leader, or None if this node leads
+    async fn leader(&self) -> Result<Option<Client>, Status> {
+        let addr = {
+            let s = self.state.read().await;
+            if matches!(s.raft.role, Role::Leader) {
+                return Ok(None);
+            }
+            s.raft
+                .leader_id
+                .as_ref()
+                .and_then(|id| s.raft.get_peer_addr(id))
+                .ok_or_else(|| Status::unavailable("No leader available"))?
+        };
+        self.client_pool
+            .get(&addr)
+            .await
+            .map(Some)
+            .map_err(|e| Status::internal(e.to_string()))
+    }
+
+    /// Change the apps as the leader and wait until a majority knows
+    async fn change_apps(
+        &self,
+        change: impl FnOnce(&mut Orchestrator) -> Result<(), OrchestratorError>,
+    ) -> Result<Response<ChangeAppResponse>, Status> {
+        let changed = {
+            let mut s = self.state.write().await;
+            if !matches!(s.raft.role, Role::Leader) {
+                return Err(Status::unavailable("Leader changed, try again"));
+            }
+            let result = change(&mut s.orchestrator).map(|()| {
+                s.raft.bump_data_version();
+                s.raft.data_version
+            });
+            s.save().map_err(save_failed)?;
+            result
+        };
+        let error = match changed {
+            Err(e) => e.to_string(),
+            Ok(version) if self.wait_until_committed(version).await => String::new(),
+            Ok(_) => {
+                "A majority of nodes did not confirm this, check the status of the app".to_string()
+            }
+        };
+        Ok(Response::new(ChangeAppResponse {
+            accepted: error.is_empty(),
+            error,
+        }))
     }
 }
 
@@ -158,6 +228,9 @@ impl NodeAgent for NodeAgentService {
         {
             s.raft.bump_data_version();
         }
+        for report in req.apps {
+            s.app_reports.insert(report.app_id.clone(), report);
+        }
         if let Some(resources) = req.resources {
             s.peer_resources
                 .insert(req.node_id.clone(), SystemSnapshot::from(resources));
@@ -213,6 +286,13 @@ impl NodeAgent for NodeAgentService {
             .raft
             .handle_append_entries_request(req.leader_id, req.term);
         let data_version = state.raft.data_version;
+        if matches!(
+            resp,
+            RaftMessage::AppendEntriesResponse { success: true, .. }
+        ) && req.data_version.is_some_and(|v| data_version >= v.into())
+        {
+            state.synced = true;
+        }
         state.save().map_err(save_failed)?;
 
         drop(state);
@@ -245,6 +325,7 @@ impl NodeAgent for NodeAgentService {
             .map(Job::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(Status::invalid_argument)?;
+        let apps = req.apps;
 
         let mut state = self.state.write().await;
         let from_leader = matches!(
@@ -255,9 +336,10 @@ impl NodeAgent for NodeAgentService {
         );
         // Ignore older updates
         if from_leader && version > state.raft.data_version {
-            state.orchestrator.restore(jobs);
+            state.orchestrator.restore(jobs, apps);
             state.raft.data_version = version;
         }
+        state.synced |= from_leader && state.raft.data_version >= version;
         state.save().map_err(save_failed)?;
 
         Ok(Response::new(ReplicateJobsResponse {
@@ -532,24 +614,13 @@ impl NodeAgent for NodeAgentService {
             }
         };
 
-        // Wait until a majority has the job
-        let deadline = Instant::now() + COMMIT_TIMEOUT;
-        loop {
-            {
-                let s = self.state.read().await;
-                if !matches!(s.raft.role, Role::Leader) || Instant::now() > deadline {
-                    return Ok(Response::new(SubmitJobResponse {
-                        accepted: false,
-                        error: "A majority of nodes did not confirm the job. It may still run, \
-                                check its status before submitting it again."
-                            .to_string(),
-                    }));
-                }
-                if s.is_committed(version) {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if !self.wait_until_committed(version).await {
+            return Ok(Response::new(SubmitJobResponse {
+                accepted: false,
+                error: "A majority of nodes did not confirm the job. It may still run, \
+                        check its status before submitting it again."
+                    .to_string(),
+            }));
         }
 
         tracing::info!("Job {} submitted.", job_id);
@@ -612,6 +683,115 @@ impl NodeAgent for NodeAgentService {
         Ok(Response::new(ReportTaskResultResponse {
             acknowledged: true,
         }))
+    }
+
+    async fn deploy_app(
+        &self,
+        request: Request<DeployAppRequest>,
+    ) -> Result<Response<ChangeAppResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut leader) = self.leader().await? {
+            return leader.deploy_app(req).await;
+        }
+        let app = req
+            .app
+            .ok_or_else(|| Status::invalid_argument("Missing app"))?;
+        let dir = self.state.read().await.apps_dir();
+        if let Err(error) = apps::check(self.client_pool.token(), &dir, &app).await {
+            return Ok(Response::new(ChangeAppResponse {
+                accepted: false,
+                error,
+            }));
+        }
+        self.change_apps(|o| o.deploy_app(app)).await
+    }
+
+    async fn change_app(
+        &self,
+        request: Request<ChangeAppRequest>,
+    ) -> Result<Response<ChangeAppResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut leader) = self.leader().await? {
+            return leader.change_app(req).await;
+        }
+        let action = AppAction::try_from(req.action)
+            .map_err(|_| Status::invalid_argument("Unknown action"))?;
+        self.change_apps(|o| o.change_app(&req.app_id, action))
+            .await
+    }
+
+    async fn get_apps(
+        &self,
+        request: Request<GetAppsRequest>,
+    ) -> Result<Response<GetAppsResponse>, Status> {
+        if let Some(mut leader) = self.leader().await? {
+            return leader.get_apps(request.into_inner()).await;
+        }
+        let s = self.state.read().await;
+        let apps = s
+            .orchestrator
+            .apps
+            .values()
+            .map(|app| {
+                let hostname = if app.node_id == s.raft.node_id {
+                    Some(&s.hostname)
+                } else {
+                    let node = s.raft.peers.iter().find(|p| p.node_id == app.node_id);
+                    node.map(|p| &p.hostname)
+                };
+                AppStatus {
+                    app: Some(App {
+                        bundle: vec![],
+                        ..app.clone()
+                    }),
+                    hostname: hostname.unwrap_or(&app.node_id).clone(),
+                    online: hostname.is_some(),
+                    report: s
+                        .app_reports
+                        .get(&app.id)
+                        .filter(|r| r.node_id == app.node_id)
+                        .cloned(),
+                }
+            })
+            .collect();
+        Ok(Response::new(GetAppsResponse { apps }))
+    }
+
+    async fn get_app_logs(
+        &self,
+        request: Request<GetAppLogsRequest>,
+    ) -> Result<Response<GetAppLogsResponse>, Status> {
+        let req = request.into_inner();
+        let (addr, dir, port) = {
+            let s = self.state.read().await;
+            let app = s
+                .orchestrator
+                .apps
+                .get(&req.app_id)
+                .ok_or_else(|| Status::not_found("Unknown app"))?;
+            let addr = if app.node_id == s.raft.node_id {
+                None
+            } else {
+                Some(
+                    s.raft
+                        .get_peer_addr(&app.node_id)
+                        .ok_or_else(|| Status::unavailable("The node of this app is offline"))?,
+                )
+            };
+            (addr, s.apps_dir(), s.port)
+        };
+        if let Some(addr) = addr {
+            let mut node = self
+                .client_pool
+                .get(&addr)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            return node.get_app_logs(req).await;
+        }
+        let logs = apps::logs(&dir, port, &req.app_id, &req.service)
+            .await
+            .map_err(Status::internal)?;
+        Ok(Response::new(GetAppLogsResponse { logs }))
     }
 
     async fn get_job_status(

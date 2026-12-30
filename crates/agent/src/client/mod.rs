@@ -77,6 +77,12 @@ pub async fn send_heartbeat(
         node_id: s.raft.node_id.clone(),
         resources: s.last_snapshot.as_ref().map(ResourceSnapshot::from),
         running_tasks: s.running_tasks.clone(),
+        apps: s
+            .app_reports
+            .values()
+            .filter(|r| r.node_id == s.raft.node_id)
+            .cloned()
+            .collect(),
     };
 
     // Release read
@@ -113,10 +119,15 @@ pub async fn send_append_entries(
     addr: &str,
     leader_id: String,
     term: u64,
+    data_version: raft::DataVersion,
 ) -> Result<AppendEntriesResponse, ClientError> {
     let mut client = pool.get(addr).await?;
 
-    let request = AppendEntriesRequest { term, leader_id };
+    let request = AppendEntriesRequest {
+        term,
+        leader_id,
+        data_version: Some(data_version.into()),
+    };
 
     raft_rpc(client.append_entries(request)).await
 }

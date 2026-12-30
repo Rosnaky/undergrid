@@ -662,3 +662,76 @@ fn waiting_reason_is_kept_until_the_task_fits() {
     assert_eq!(orch.schedule_ready_tasks("job-1", &make_nodes(1)).len(), 1);
     assert!(orch.get_waiting_reason("job-1").is_none());
 }
+
+fn app(id: &str, gpu: bool) -> mesh::undergrid::App {
+    mesh::undergrid::App {
+        id: id.to_string(),
+        cpu_cores: 1.0,
+        memory_bytes: 1000,
+        disk_bytes: 1000,
+        gpu,
+        bundle: vec![1],
+        ..Default::default()
+    }
+}
+
+fn app_node(id: &str, gpu: u32) -> NodeResources {
+    NodeResources {
+        node_id: id.to_string(),
+        available_cpu: 4.0,
+        available_memory_bytes: 10_000,
+        available_disk_bytes: 10_000,
+        available_gpu: gpu,
+    }
+}
+
+#[test]
+fn apps_stay_on_their_node() {
+    let mut o = Orchestrator::new(DrfScheduler);
+    o.deploy_app(app("web", false)).unwrap();
+    assert!(o.place_apps(&[app_node("A", 0)]));
+    assert_eq!(o.reserved_resources()["A"], (1.0, 1000, 1000));
+
+    // The data is still on A
+    o.requeue_lost_tasks(|_| false);
+    assert!(!o.place_apps(&[app_node("B", 0)]));
+    o.change_app("web", mesh::undergrid::AppAction::Stop)
+        .unwrap();
+    let mut update = app("web", false);
+    update.bundle = vec![2];
+    o.deploy_app(update).unwrap();
+    let web = &o.apps["web"];
+    assert_eq!((web.node_id.as_str(), web.running), ("A", true));
+    assert_eq!(web.bundle, vec![2]);
+
+    o.change_app("web", mesh::undergrid::AppAction::Remove)
+        .unwrap();
+    assert!(o.apps.is_empty());
+    assert!(
+        o.change_app("web", mesh::undergrid::AppAction::Start)
+            .is_err()
+    );
+}
+
+#[test]
+fn gpu_apps_wait_for_a_node_with_a_gpu() {
+    let mut o = Orchestrator::new(DrfScheduler);
+    o.deploy_app(app("cubert", true)).unwrap();
+    assert!(!o.place_apps(&[app_node("A", 0)]));
+    assert!(o.place_apps(&[app_node("A", 0), app_node("B", 1)]));
+    assert_eq!(o.apps["cubert"].node_id, "B");
+}
+
+#[test]
+fn invalid_apps_are_rejected() {
+    let mut o = Orchestrator::new(DrfScheduler);
+    for id in ["", "../etc", "Web", "-a", "a b"] {
+        assert!(o.deploy_app(app(id, false)).is_err(), "{}", id);
+    }
+    let mut large = app("web", false);
+    large.bundle = vec![0; 2 * 1024 * 1024];
+    assert!(o.deploy_app(large).is_err());
+    let mut no_cpu = app("web", false);
+    no_cpu.cpu_cores = 0.0;
+    assert!(o.deploy_app(no_cpu).is_err());
+}
