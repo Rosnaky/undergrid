@@ -30,6 +30,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-stream",
  "toml",
  "tonic",
  "tonic-reflection",
@@ -297,6 +298,7 @@ dependencies = [
  "mesh",
  "serde",
  "tokio",
+ "tokio-stream",
  "toml",
  "tonic",
 ]
@@ -871,6 +873,7 @@ dependencies = [
  "raft",
  "runtime",
  "sha2",
+ "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

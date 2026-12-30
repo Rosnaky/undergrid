@@ -1,4 +1,5 @@
 mod compose;
+pub mod data;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -16,7 +17,10 @@ use mesh::{
 use raft::Role;
 use tokio::{sync::RwLock, task::JoinSet};
 
-use crate::{apps::compose::Compose, node::state::NodeState};
+use crate::{
+    apps::{compose::Compose, data::AppData},
+    node::state::NodeState,
+};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
@@ -91,7 +95,7 @@ impl From<Vec<ServiceReport>> for Update {
 }
 
 /// Unique for each deploy, since bundles start with a random nonce
-fn deployment(app: &App) -> String {
+pub fn deployment(app: &App) -> String {
     app.bundle
         .iter()
         .take(24)
@@ -241,9 +245,14 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             let waiting = retries
                 .get(&id)
                 .is_some_and(|r| r.deployment == deployment && r.at > Instant::now());
-            if waiting || !busy.insert(id.clone()) {
+            if waiting || busy.contains(&id) {
                 continue;
             }
+            // Its data is being copied
+            let Ok(lock) = state.write().await.app_lock(&id).try_lock_owned() else {
+                continue;
+            };
+            busy.insert(id.clone());
             let restarted_lately: HashSet<String> = restarts
                 .iter()
                 .filter(|((app, _), r)| *app == id && !r.may_restart())
@@ -251,6 +260,7 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 .collect();
             let (root, token) = (root.clone(), token.clone());
             tasks.spawn(async move {
+                let _lock = lock;
                 let result =
                     update(&root, port, &token, &id, app.as_ref(), &restarted_lately).await;
                 (id, deployment, result)
@@ -278,6 +288,8 @@ async fn update(
         fs::remove_file(marker).map_err(|e| e.to_string())?;
         return Ok(vec![].into());
     };
+
+    AppData::new(root, port, id).claim_spare(app).await?;
 
     let services = compose.services().await?;
     if !app.running {

@@ -6,13 +6,15 @@ use std::{
 
 use mesh::undergrid::{
     AddPeerRequest, AddPeerResponse, App, AppAction, AppStatus, AppendEntriesRequest,
-    AppendEntriesResponse, ChangeAppRequest, ChangeAppResponse, DeployAppRequest,
-    DispatchTaskRequest, DispatchTaskResponse, ForgetNodeRequest, ForgetNodeResponse,
-    GetAppLogsRequest, GetAppLogsResponse, GetAppsRequest, GetAppsResponse, GetJobStatusRequest,
-    GetJobStatusResponse, HeartbeatRequest, HeartbeatResponse, PingRequest, PingResponse,
-    RegisterRequest, RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest,
-    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, SubmitJobRequest,
-    SubmitJobResponse, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
+    AppendEntriesResponse, AssignAppRequest, AssignAppResponse, ChangeAppRequest,
+    ChangeAppResponse, DeployAppRequest, DispatchTaskRequest, DispatchTaskResponse,
+    ForgetNodeRequest, ForgetNodeResponse, GetAppLogsRequest, GetAppLogsResponse, GetAppsRequest,
+    GetAppsResponse, GetJobStatusRequest, GetJobStatusResponse, HeartbeatRequest,
+    HeartbeatResponse, MoveAppRequest, MoveAppResponse, PingRequest, PingResponse,
+    PullVolumeRequest, PushVolumeResponse, ReceiveAppResponse, RegisterRequest, RegisterResponse,
+    RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest, ReplicateJobsResponse,
+    ReportTaskResultRequest, ReportTaskResultResponse, SubmitJobRequest, SubmitJobResponse,
+    VolumeData, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
 };
 use raft::{DataVersion, RaftMessage, Role};
 use runtime::{
@@ -20,8 +22,9 @@ use runtime::{
     job::{Job, JobSpec},
     task::{Task, TaskId, TaskOutput, TaskSpec},
 };
-use tokio::sync::RwLock;
-use tonic::{Request, Response, Status};
+use tokio::sync::{RwLock, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
     apps,
@@ -39,9 +42,10 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPORT_ATTEMPTS: u32 = 30;
 const REPORT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
 pub struct NodeAgentService {
-    state: Arc<RwLock<NodeState>>,
-    client_pool: ClientPool,
+    pub(super) state: Arc<RwLock<NodeState>>,
+    pub(super) client_pool: ClientPool,
 }
 
 impl NodeAgentService {
@@ -91,6 +95,24 @@ impl NodeAgentService {
         &self,
         change: impl FnOnce(&mut Orchestrator) -> Result<(), OrchestratorError>,
     ) -> Result<Response<ChangeAppResponse>, Status> {
+        let error = match self.commit_apps(change).await? {
+            Err(e) => e.to_string(),
+            Ok(true) => String::new(),
+            Ok(false) => {
+                "A majority of nodes did not confirm this, check the status of the app".to_string()
+            }
+        };
+        Ok(Response::new(ChangeAppResponse {
+            accepted: error.is_empty(),
+            error,
+        }))
+    }
+
+    /// Returns whether a majority confirmed the change
+    async fn commit_apps(
+        &self,
+        change: impl FnOnce(&mut Orchestrator) -> Result<(), OrchestratorError>,
+    ) -> Result<Result<bool, OrchestratorError>, Status> {
         let changed = {
             let mut s = self.state.write().await;
             if !matches!(s.raft.role, Role::Leader) {
@@ -103,17 +125,10 @@ impl NodeAgentService {
             s.save().map_err(save_failed)?;
             result
         };
-        let error = match changed {
-            Err(e) => e.to_string(),
-            Ok(version) if self.wait_until_committed(version).await => String::new(),
-            Ok(_) => {
-                "A majority of nodes did not confirm this, check the status of the app".to_string()
-            }
-        };
-        Ok(Response::new(ChangeAppResponse {
-            accepted: error.is_empty(),
-            error,
-        }))
+        Ok(match changed {
+            Ok(version) => Ok(self.wait_until_committed(version).await),
+            Err(e) => Err(e),
+        })
     }
 }
 
@@ -715,11 +730,12 @@ impl NodeAgent for NodeAgentService {
             .apps
             .values()
             .map(|app| {
-                let hostname = if app.node_id == s.raft.node_id {
-                    Some(&s.hostname)
+                let (hostname, address) = if app.node_id == s.raft.node_id {
+                    let address = format!("http://{}:{}", s.bind_address, s.port);
+                    (Some(&s.hostname), Some(address))
                 } else {
                     let node = s.raft.peers.iter().find(|p| p.node_id == app.node_id);
-                    node.map(|p| &p.hostname)
+                    (node.map(|p| &p.hostname), node.map(|p| p.addr()))
                 };
                 AppStatus {
                     app: Some(App {
@@ -733,6 +749,7 @@ impl NodeAgent for NodeAgentService {
                         .get(&app.id)
                         .filter(|r| r.node_id == app.node_id)
                         .cloned(),
+                    address: address.unwrap_or_default(),
                 }
             })
             .collect();
@@ -774,6 +791,71 @@ impl NodeAgent for NodeAgentService {
             .await
             .map_err(Status::internal)?;
         Ok(Response::new(GetAppLogsResponse { logs }))
+    }
+
+    async fn push_volume(
+        &self,
+        request: Request<Streaming<VolumeData>>,
+    ) -> Result<Response<PushVolumeResponse>, Status> {
+        let service = self.clone();
+        // The app has to start again even if the client is gone
+        tokio::spawn(async move { service.push(request.into_inner()).await })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(PushVolumeResponse {}))
+    }
+
+    type PullVolumeStream = ReceiverStream<Result<VolumeData, Status>>;
+
+    async fn pull_volume(
+        &self,
+        request: Request<PullVolumeRequest>,
+    ) -> Result<Response<Self::PullVolumeStream>, Status> {
+        self.pull(request.into_inner()).await.map(Response::new)
+    }
+
+    async fn move_app(
+        &self,
+        request: Request<MoveAppRequest>,
+    ) -> Result<Response<MoveAppResponse>, Status> {
+        let service = self.clone();
+        tokio::spawn(async move { service.move_app_away(request.into_inner()).await })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(MoveAppResponse {}))
+    }
+
+    type ReceiveAppStream = ReceiverStream<Result<ReceiveAppResponse, Status>>;
+
+    async fn receive_app(
+        &self,
+        request: Request<Streaming<VolumeData>>,
+    ) -> Result<Response<Self::ReceiveAppStream>, Status> {
+        let service = self.clone();
+        let (tx, rx) = mpsc::channel(2);
+        tokio::spawn(async move {
+            let result = service.receive(request.into_inner(), tx.clone()).await;
+            if let Err(e) = result {
+                tracing::warn!("Could not receive an app: {}", e.message());
+                let _ = tx.send(Err(e)).await;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn assign_app(
+        &self,
+        request: Request<AssignAppRequest>,
+    ) -> Result<Response<AssignAppResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut leader) = self.leader().await? {
+            return leader.assign_app(req).await;
+        }
+        match self.commit_apps(|o| o.assign_app(&req)).await? {
+            Ok(true) => Ok(Response::new(AssignAppResponse {})),
+            Ok(false) => Err(Status::unavailable("A majority of nodes did not confirm")),
+            Err(e) => Err(Status::failed_precondition(e.to_string())),
+        }
     }
 
     async fn get_job_status(

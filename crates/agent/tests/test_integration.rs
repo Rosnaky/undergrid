@@ -2800,6 +2800,247 @@ services:
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Runs a script in a volume and returns what it printed
+fn in_volume(volume: &str, script: &str) -> String {
+    let mount = format!("{}:/v", volume);
+    let output = std::process::Command::new("docker")
+        .args([
+            "run", "--rm", "-w", "/v", "-v", &mount, "alpine:3", "sh", "-c",
+        ])
+        .arg(script)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn has_volume(volume: &str) -> bool {
+    std::process::Command::new("docker")
+        .args(["volume", "inspect", volume])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn push_request(
+    file: &str,
+    replace: bool,
+    is_valid: bool,
+) -> impl futures::Stream<Item = mesh::undergrid::VolumeData> + use<> {
+    use mesh::undergrid::{VolumeData, VolumeTarget, volume_data::Part};
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), file).unwrap();
+    let tar = std::process::Command::new("tar")
+        .args(["-cf", "-", "."])
+        .current_dir(&dir)
+        .output()
+        .unwrap()
+        .stdout;
+    std::fs::remove_dir_all(dir).unwrap();
+    let hash = if is_valid {
+        mesh::transfer::sha256(&tar)
+    } else {
+        vec![0; 32]
+    };
+    let target = VolumeTarget {
+        app_id: "test".to_string(),
+        volume: "data".to_string(),
+        keep_owners: false,
+        replace,
+    };
+    futures::stream::iter(
+        [Part::Target(target), Part::Data(tar), Part::Sha256(hash)]
+            .map(|part| VolumeData { part: Some(part) }),
+    )
+}
+
+// Needs Docker
+#[tokio::test]
+async fn app_moves_with_its_data() {
+    use mesh::undergrid::{App, DeployAppRequest, MoveAppRequest};
+
+    let nodes = [
+        start_node("A", allocate_port()).await,
+        start_node("B", allocate_port()).await,
+    ];
+    wire_peers(&[&nodes[0], &nodes[1]]).await;
+    let pool = ClientPool::new(test_token());
+    let mut tasks = vec![];
+    let mut dirs = vec![];
+    for node in &nodes {
+        let dir = temp_dir();
+        node.state.write().await.load(&dir).unwrap();
+        dirs.push(dir);
+        set_fake_resources(&node.state).await;
+        let (state, tick_pool) = (node.state.clone(), pool.clone());
+        tasks.push(tokio::spawn(async move {
+            loop {
+                agent::node::runner::handle_raft_tick(&state, &tick_pool).await;
+                agent::node::runner::handle_orchestrator_tick(&state, &tick_pool).await;
+                sleep(Duration::from_millis(50)).await;
+            }
+        }));
+        let apps = agent::apps::run_apps(node.state.clone(), test_token());
+        tasks.push(tokio::spawn(apps));
+    }
+    sleep(Duration::from_millis(3000)).await;
+
+    let addr = |node: &TestNode| format!("http://127.0.0.1:{}", node.port);
+    let compose = "
+services:
+  web:
+    image: alpine:3
+    init: true
+    command: [sleep, '1000']
+    restart: always
+    volumes: ['data:/data']
+volumes: {data: {}}
+";
+    let app = App {
+        id: "test".to_string(),
+        cpu_cores: 0.1,
+        memory_bytes: 1000,
+        disk_bytes: 1000,
+        bundle: make_bundle("test", compose),
+        ..Default::default()
+    };
+    let mut client = pool.get(&addr(&nodes[0])).await.unwrap();
+    let deployed = client.deploy_app(DeployAppRequest { app: Some(app) }).await;
+    assert!(deployed.unwrap().into_inner().accepted);
+
+    let place = || async {
+        for _ in 0..200 {
+            if let Some(app) = nodes[0].state.read().await.orchestrator.apps.get("test")
+                && !app.node_id.is_empty()
+            {
+                return app.clone();
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        panic!("App was not placed");
+    };
+    let placed = place().await;
+    let (old, new) = if placed.node_id == "A" {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    let marker = |i: usize, kind: &str| {
+        let apps = format!("apps-{}/test.{}", nodes[i].port, kind);
+        dirs[i].join(apps)
+    };
+    let volume = |i: usize| format!("undergrid-{}-test_data", nodes[i].port);
+    let wait_until = async |done: &dyn Fn() -> bool| {
+        for _ in 0..300 {
+            if done() {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        panic!("Timed out");
+    };
+    let is_deployed =
+        |i| std::fs::read_to_string(marker(i, "deployed")).is_ok_and(|m| !m.is_empty());
+    wait_until(&|| is_deployed(old)).await;
+
+    // Existing files are only replaced by a complete copy
+    let mut node = pool.open(&addr(&nodes[old])).unwrap();
+    in_volume(&volume(old), "chown 70:80 . && echo old > '.a b'");
+    assert!(
+        node.push_volume(push_request("new", false, true))
+            .await
+            .is_err()
+    );
+    assert!(
+        node.push_volume(push_request("new", true, false))
+            .await
+            .is_err()
+    );
+    assert_eq!(in_volume(&volume(old), "ls -A"), ".a b\n");
+    node.push_volume(push_request("new", true, true))
+        .await
+        .unwrap();
+    let files = "ls -A && stat -c '%u:%g' . new && cat new";
+    let expected = "new\n70:80\n70:80\nnew";
+    assert_eq!(in_volume(&volume(old), files), expected);
+
+    // Older data on the other node is not overwritten
+    let project = format!(
+        "com.docker.compose.project=undergrid-{}-test",
+        nodes[new].port
+    );
+    std::process::Command::new("docker")
+        .args(["volume", "create", "--label", &project, "--label"])
+        .args(["com.docker.compose.volume=data", &volume(new)])
+        .output()
+        .unwrap();
+    let request = MoveAppRequest {
+        app_id: "test".to_string(),
+        hostname: nodes[new].node_id.clone(),
+    };
+    let refused = node.move_app(request.clone()).await.unwrap_err();
+    assert!(refused.message().contains("older data"), "{}", refused);
+    assert_eq!(place().await.node_id, nodes[old].node_id);
+    std::process::Command::new("docker")
+        .args(["volume", "rm", &volume(new)])
+        .output()
+        .unwrap();
+
+    node.move_app(request).await.unwrap();
+    assert_eq!(in_volume(&volume(new), files), expected);
+    wait_until(&|| is_deployed(new) && !marker(old, "deployed").exists()).await;
+    assert!(!marker(new, "spare").exists());
+
+    // The old volume is kept until the app is healthy
+    let service = NodeAgentService::new(nodes[old].state.clone(), pool.clone());
+    service.remove_spares(Duration::from_secs(600)).await;
+    assert!(has_volume(&volume(old)));
+    for _ in 0..60 {
+        for i in [0, 1] {
+            // Heartbeats are not running in this test
+            let report = nodes[new]
+                .state
+                .read()
+                .await
+                .app_reports
+                .get("test")
+                .cloned();
+            if let Some(report) = report {
+                let mut s = nodes[i].state.write().await;
+                s.app_reports.insert("test".to_string(), report);
+            }
+        }
+        service.remove_spares(Duration::ZERO).await;
+        if !has_volume(&volume(old)) {
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(!has_volume(&volume(old)));
+    assert_eq!(in_volume(&volume(new), files), expected);
+
+    for task in tasks {
+        task.abort();
+    }
+    for i in [0, 1] {
+        let project = format!("undergrid-{}-test", nodes[i].port);
+        std::process::Command::new("docker")
+            .args(["compose", "-p", &project, "down", "-t", "0"])
+            .current_dir("/")
+            .output()
+            .unwrap();
+    }
+    std::process::Command::new("docker")
+        .args(["volume", "rm", &volume(new)])
+        .output()
+        .unwrap();
+    for (node, dir) in nodes.into_iter().zip(dirs) {
+        shutdown_node(node);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn follower_is_synced_once_it_has_the_leaders_version() {
     let leader = start_node("A", allocate_port()).await;

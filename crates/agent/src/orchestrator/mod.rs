@@ -2,17 +2,17 @@ pub mod orchestrator_error;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use mesh::undergrid::{App, AppAction};
+use mesh::undergrid::{App, AppAction, AssignAppRequest};
 use runtime::{
     job::{Job, JobId, JobSpec, JobState},
     task::{ResourceRequirements, TaskId, TaskKind, TaskOutput, TaskSpec, TaskState},
 };
 use scheduler::{NodeResources, Scheduler};
 
-use crate::orchestrator::orchestrator_error::OrchestratorError;
+use crate::{apps::deployment, orchestrator::orchestrator_error::OrchestratorError};
 
 /// Finished jobs to keep in memory
 const MAX_FINISHED_JOBS: usize = 100;
@@ -216,15 +216,18 @@ impl Orchestrator {
         } else if app.bundle.len() > MAX_BUNDLE_BYTES {
             "The files of an app must be smaller than 1 MiB"
         } else {
-            let node_id = self
-                .apps
-                .get(&app.id)
-                .map(|old| old.node_id.clone())
-                .unwrap_or_default();
+            let (node_id, created_ms) = match self.apps.get(&app.id) {
+                Some(old) => (old.node_id.clone(), old.created_ms),
+                None => {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                    (String::new(), now.unwrap_or_default().as_millis() as u64)
+                }
+            };
             self.apps.insert(
                 app.id.clone(),
                 App {
                     node_id,
+                    created_ms,
                     running: true,
                     ..app
                 },
@@ -248,6 +251,22 @@ impl Orchestrator {
                 self.apps.remove(id);
             }
         }
+        Ok(())
+    }
+
+    /// Give an app to the node that received its data
+    pub fn assign_app(&mut self, req: &AssignAppRequest) -> Result<(), OrchestratorError> {
+        let app = self.apps.get_mut(&req.app_id).filter(|app| {
+            app.created_ms == req.created_ms
+                && (app.node_id == req.to_node_id
+                    || app.node_id == req.from_node_id && deployment(app) == req.deployment)
+        });
+        let Some(app) = app else {
+            return Err(OrchestratorError::ValidationError(
+                "The app changed during the move".to_string(),
+            ));
+        };
+        app.node_id = req.to_node_id.clone();
         Ok(())
     }
 

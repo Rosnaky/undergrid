@@ -1,19 +1,28 @@
 use std::{
+    convert::identity,
     path::{Component, Path},
-    process::Command,
+    process::{Command, Stdio},
+    time::Duration,
 };
 
 use clap::Subcommand;
 use mesh::{
     auth::{AddToken, Token},
-    secrets,
+    secrets, transfer,
     undergrid::{
         App, AppAction, AppStatus, ChangeAppRequest, ChangeAppResponse, DeployAppRequest,
-        GetAppLogsRequest, GetAppsRequest, node_agent_client::NodeAgentClient,
+        GetAppLogsRequest, GetAppsRequest, MoveAppRequest, PullVolumeRequest, VolumeTarget,
+        node_agent_client::NodeAgentClient, volume_data::Part,
     },
 };
 use serde::Deserialize;
-use tonic::{service::interceptor::InterceptedService, transport::Channel};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{
+    Code,
+    service::interceptor::InterceptedService,
+    transport::{Channel, Endpoint},
+};
 
 const COMPOSE_FILES: [&str; 4] = [
     "compose.yaml",
@@ -43,6 +52,31 @@ pub enum AppCommands {
     Start { app: String },
     /// Remove an app, its volumes stay on the node
     Remove { app: String },
+    /// Copy local files into a volume, the app stops for a moment
+    Push {
+        app: String,
+        /// Name in docker-compose.yml
+        volume: String,
+        /// Folder, or a .tar file to keep the owners of the files
+        path: String,
+        /// Delete the files that are in the volume now
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Copy a volume to this machine, the app stops for a moment
+    Pull {
+        app: String,
+        /// Name in docker-compose.yml
+        volume: String,
+        /// New folder, or a .tar file to keep the owners of the files
+        path: String,
+    },
+    /// Move an app and its volumes to another node
+    Move {
+        app: String,
+        /// Hostname or node ID
+        node: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -111,6 +145,43 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
         AppCommands::Stop { app } => change(client, app, AppAction::Stop, "stopped").await?,
         AppCommands::Start { app } => change(client, app, AppAction::Start, "started").await?,
         AppCommands::Remove { app } => change(client, app, AppAction::Remove, "removed").await?,
+        AppCommands::Push {
+            app,
+            volume,
+            path,
+            replace,
+        } => {
+            let mut node = node_of(client, &app, token).await?;
+            let target = VolumeTarget {
+                app_id: app,
+                volume,
+                keep_owners: is_tar(&path),
+                replace,
+            };
+            push(&mut node, target, &path).await?;
+            println!("Copied '{}'", path);
+        }
+        AppCommands::Pull { app, volume, path } => {
+            let mut node = node_of(client, &app, token).await?;
+            let request = PullVolumeRequest {
+                app_id: app,
+                volume,
+            };
+            pull(&mut node, request, &path).await?;
+            println!("Saved to '{}'", path);
+        }
+        AppCommands::Move { app, node } => {
+            println!("Moving '{}' to {}, this can take a while...", app, node);
+            node_of(client, &app, token)
+                .await?
+                .move_app(MoveAppRequest {
+                    app_id: app.clone(),
+                    hostname: node.clone(),
+                })
+                .await
+                .map_err(message)?;
+            println!("App '{}' moved, it starts on {} now", app, node);
+        }
     }
     Ok(())
 }
@@ -131,6 +202,118 @@ async fn change(
         .into_inner();
     finish(response, &format!("App '{}' {}", app_id, done));
     Ok(())
+}
+
+/// Data goes directly to the node that runs the app
+async fn node_of(client: &mut Client, app: &str, token: &Token) -> Result<Client, Error> {
+    let response = client
+        .get_apps(GetAppsRequest {})
+        .await
+        .map_err(message)?
+        .into_inner();
+    let status = response
+        .apps
+        .into_iter()
+        .find(|s| s.app.as_ref().is_some_and(|a| a.id == app))
+        .ok_or_else(|| format!("Unknown app {}", app))?;
+    if status.address.is_empty() {
+        return Err(format!("The node of {} is offline", app).into());
+    }
+    let channel = Endpoint::from_shared(status.address)?
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .connect()
+        .await?;
+    Ok(NodeAgentClient::with_interceptor(
+        channel,
+        AddToken(token.clone()),
+    ))
+}
+
+fn is_tar(path: &str) -> bool {
+    path.ends_with(".tar")
+}
+
+async fn push(node: &mut Client, target: VolumeTarget, path: &str) -> Result<(), Error> {
+    let is_file = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to read '{}': {}", path, e))?
+        .is_file();
+    if is_file != is_tar(path) {
+        return Err(format!("'{}' is neither a folder nor a .tar file", path).into());
+    }
+    let mut cmd = tokio::process::Command::new(if is_file { "cat" } else { "tar" });
+    if is_file {
+        cmd.arg("--").arg(path);
+    } else {
+        cmd.args(["--create", "--file=-", "--directory", path, "."]);
+    }
+    let mut child = cmd.stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+    let stdout = child.stdout.take().ok_or("No output")?;
+
+    let (tx, rx) = mpsc::channel(4);
+    // The response tells why the node stopped reading
+    let send = async move {
+        let sent = async {
+            transfer::send_part(Part::Target(target), &tx, identity).await?;
+            transfer::send(stdout, &tx, identity).await
+        };
+        let Ok(hash) = sent.await else {
+            return true;
+        };
+        // Without the hash the node ignores what it got
+        let is_complete = child.wait().await.is_ok_and(|status| status.success());
+        if is_complete {
+            let _ = transfer::send_part(Part::Sha256(hash), &tx, identity).await;
+        }
+        is_complete
+    };
+    let (is_complete, response) = tokio::join!(send, node.push_volume(ReceiverStream::new(rx)));
+    match response {
+        _ if !is_complete => Err("Could not read all files, nothing was changed".into()),
+        Ok(_) => Ok(()),
+        Err(e) if e.code() == Code::AlreadyExists => {
+            Err(format!("{}, add --replace to delete them", e.message()).into())
+        }
+        Err(e) => Err(message(e).into()),
+    }
+}
+
+async fn pull(node: &mut Client, request: PullVolumeRequest, path: &str) -> Result<(), Error> {
+    if Path::new(path).exists() {
+        return Err(format!("'{}' already exists", path).into());
+    }
+    let mut stream = node
+        .pull_volume(request)
+        .await
+        .map_err(message)?
+        .into_inner();
+    let part = format!("{}.part", path.trim_end_matches('/'));
+    let result = async {
+        // Can contain secrets
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&part)
+            .await?;
+        transfer::receive(&mut stream, &mut file).await?;
+        file.sync_all().await?;
+        if is_tar(path) {
+            std::fs::rename(&part, path)?;
+            return Ok(());
+        }
+        std::fs::create_dir(path)?;
+        let status = Command::new("tar")
+            .args(["--extract", "--file", &part, "--directory", path])
+            .status()?;
+        if !status.success() {
+            return Err(format!("Not all files could be written to '{}'", path).into());
+        }
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_file(&part);
+    result
 }
 
 fn finish(response: ChangeAppResponse, done: &str) {
@@ -193,6 +376,7 @@ fn load(dir: &Path, token: &Token) -> Result<App, Error> {
         gpu: def.gpu,
         node_id: String::new(),
         running: true,
+        created_ms: 0,
     })
 }
 

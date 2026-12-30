@@ -106,6 +106,24 @@ Deploy again to update an app. This also pulls new images. `app stop`, `app star
 
 A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
 
+### Moving data
+Copy files into a volume, copy a volume to your machine, or move an app with all of its volumes to another node. The app stops while its data is copied and starts again afterwards.
+```
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> app push <app> <volume> path/to/folder
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> app pull <app> <volume> path/to/new-folder
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> app move <app> <hostname>
+```
+
+`<volume>` is the name in `docker-compose.yml`. `push` puts the contents of the folder into the volume, and refuses if there are files already unless you add `--replace`, which deletes them. The volume needs free space for both the old and the new files.
+
+Files of a folder get the owner of the volume. Use a path that ends with `.tar` to keep the owners instead, for example to bring in a database from a volume on your machine. Stop the database first
+```
+docker run --rm -v <local volume>:/v alpine:3 tar -C /v -cf - . > db.tar
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> app push <app> <volume> db.tar --replace
+```
+
+If a move fails, the app starts again where it was. After a move the old volumes are kept for at least 10 minutes and deleted once the app is healthy on its new node.
+
 ## Architecture
 Nodes talk to each other over gRPC, with the message and service definitions in `proto/undergrid.proto`.
 

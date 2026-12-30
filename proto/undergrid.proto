@@ -264,6 +264,8 @@ message App {
     // Empty until a node has room
     string node_id = 7;
     bool running = 8;
+    // Set by the leader, a removed app that is deployed again gets a new one
+    uint64 created_ms = 9;
 }
 
 message ServiceReport {
@@ -310,6 +312,7 @@ message AppStatus {
     string hostname = 2;
     bool online = 3;
     AppReport report = 4;
+    string address = 5;
 }
 
 message GetAppsResponse {
@@ -325,6 +328,56 @@ message GetAppLogsRequest {
 message GetAppLogsResponse {
     string logs = 1;
 }
+
+// App data
+
+message VolumeTarget {
+    string app_id = 1;
+    string volume = 2;
+    // Otherwise files get the owner of the volume
+    bool keep_owners = 3;
+    bool replace = 4;
+}
+
+message VolumeData {
+    oneof part {
+        // Starts a move
+        App app = 1;
+        // Starts a volume, followed by a tar file and its hash
+        VolumeTarget target = 2;
+        bytes data = 3;
+        bytes sha256 = 4;
+        // All volumes of a moving app were sent
+        bool complete = 5;
+    }
+}
+
+message PushVolumeResponse {}
+
+message PullVolumeRequest {
+    string app_id = 1;
+    string volume = 2;
+}
+
+// Sent when the node is ready for the volumes and when it has them
+message ReceiveAppResponse {}
+
+message MoveAppRequest {
+    string app_id = 1;
+    string hostname = 2;
+}
+
+message MoveAppResponse {}
+
+message AssignAppRequest {
+    string app_id = 1;
+    string from_node_id = 2;
+    string to_node_id = 3;
+    uint64 created_ms = 4;
+    string deployment = 5;
+}
+
+message AssignAppResponse {}
 
 // Get Job Status
 
@@ -357,4 +410,10 @@ service NodeAgent {
     rpc ChangeApp (ChangeAppRequest) returns (ChangeAppResponse);
     rpc GetApps (GetAppsRequest) returns (GetAppsResponse);
     rpc GetAppLogs (GetAppLogsRequest) returns (GetAppLogsResponse);
+    rpc PushVolume (stream VolumeData) returns (PushVolumeResponse);
+    rpc PullVolume (PullVolumeRequest) returns (stream VolumeData);
+    rpc MoveApp (MoveAppRequest) returns (MoveAppResponse);
+    // Between nodes during a move
+    rpc ReceiveApp (stream VolumeData) returns (stream ReceiveAppResponse);
+    rpc AssignApp (AssignAppRequest) returns (AssignAppResponse);
 }

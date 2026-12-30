@@ -735,3 +735,37 @@ fn invalid_apps_are_rejected() {
     no_cpu.cpu_cores = 0.0;
     assert!(o.deploy_app(no_cpu).is_err());
 }
+
+#[test]
+fn app_is_only_assigned_if_it_did_not_change_during_the_move() {
+    let mut o = Orchestrator::new(DrfScheduler);
+    o.deploy_app(app("a", false)).unwrap();
+    assert!(o.place_apps(&[app_node("A", 0)]));
+    let request = mesh::undergrid::AssignAppRequest {
+        app_id: "a".to_string(),
+        from_node_id: "A".to_string(),
+        to_node_id: "B".to_string(),
+        created_ms: o.apps["a"].created_ms,
+        deployment: agent::apps::deployment(&o.apps["a"]),
+    };
+
+    let update = mesh::undergrid::App {
+        bundle: vec![2],
+        ..app("a", false)
+    };
+    o.deploy_app(update).unwrap();
+    assert!(o.assign_app(&request).is_err());
+    assert_eq!(o.apps["a"].node_id, "A");
+
+    o.deploy_app(app("a", false)).unwrap();
+    // The answer can get lost, so the node may ask twice
+    assert!(o.assign_app(&request).is_ok());
+    assert!(o.assign_app(&request).is_ok());
+    assert_eq!(o.apps["a"].node_id, "B");
+
+    let older = mesh::undergrid::AssignAppRequest {
+        created_ms: 1,
+        ..request
+    };
+    assert!(o.assign_app(&older).is_err());
+}

@@ -2,13 +2,14 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use mesh::undergrid::{AppReport, JobSnapshot, NodeInfo, ReplicateJobsRequest, ResourceSnapshot};
 use raft::{DataVersion, RaftNode, Role};
 use runtime::job::Job;
 use scheduler::NodeResources;
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 
 use crate::{node::storage::Storage, orchestrator::Orchestrator, system::SystemSnapshot};
 
@@ -21,9 +22,10 @@ pub struct NodeState {
     pub peer_resources: HashMap<String, SystemSnapshot>, // node_id -> latest snapshot
     pub running_tasks: Vec<String>,
     pub app_reports: HashMap<String, AppReport>, // app_id -> latest report
-    pub synced: bool,                            // has the leader's jobs and apps
+    app_locks: HashMap<String, Arc<Mutex<()>>>,
+    pub synced: bool,                             // has the leader's jobs and apps
     pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
-    pub replicating: HashSet<String>,            // node_ids being updated
+    pub replicating: HashSet<String>,             // node_ids being updated
     cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
@@ -48,6 +50,7 @@ impl NodeState {
             peer_resources: HashMap::new(),
             running_tasks: Vec::new(),
             app_reports: HashMap::new(),
+            app_locks: HashMap::new(),
             synced: false,
             replicated: HashMap::new(),
             replicating: HashSet::new(),
@@ -171,6 +174,11 @@ impl NodeState {
             })
             .count();
         holders + 1 >= self.raft.quorum()
+    }
+
+    /// Held while the containers or the data of an app change
+    pub fn app_lock(&mut self, id: &str) -> Arc<Mutex<()>> {
+        self.app_locks.entry(id.to_string()).or_default().clone()
     }
 
     /// Free resources of each node

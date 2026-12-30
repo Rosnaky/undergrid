@@ -143,8 +143,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(node_id = %config.node_id, %addr, "Undergrid node starting");
 
+    tokio::spawn(service.clone().run_spare_cleanup());
     let grpc_handle = tokio::spawn(
         tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(std::time::Duration::from_secs(10)))
             .add_service(InterceptedService::new(
                 NodeAgentServer::new(service).max_decoding_message_size(MAX_MESSAGE_BYTES),
                 CheckToken(token.clone()),

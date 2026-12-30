@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -10,9 +11,9 @@ use mesh::undergrid::ServiceReport;
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, process::Command};
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub const TIMEOUT: Duration = Duration::from_secs(60);
 /// Pulling images and waiting for health checks takes a while
-const START_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const START_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// A compose project in its own folder
 pub struct Compose {
@@ -71,6 +72,12 @@ impl Compose {
         self.with_config(config, &args).await
     }
 
+    /// Create the containers and volumes but start nothing
+    pub async fn create(&self, config: &Config) -> Result<(), String> {
+        self.with_config(config, &["up", "--no-start", "--quiet-pull"])
+            .await
+    }
+
     pub async fn restart(&self, service: &str) -> Result<(), String> {
         self.without_config(&["restart", "--", service])
             .await
@@ -86,6 +93,32 @@ impl Compose {
         self.without_config(&["down", "--remove-orphans"])
             .await
             .map(|_| ())
+    }
+
+    /// Names in the compose file and in Docker
+    pub async fn volumes(&self) -> Result<BTreeMap<String, String>, String> {
+        let mut cmd = docker();
+        cmd.args(["volume", "ls", "--filter"])
+            .arg(format!("label=com.docker.compose.project={}", self.project))
+            .args([
+                "--format",
+                "{{.Label \"com.docker.compose.volume\"}} {{.Name}}",
+            ]);
+        Ok(pairs(&output(cmd, None, TIMEOUT).await?).collect())
+    }
+
+    /// Docker's name and the path of each mounted volume
+    pub async fn volume_mounts(&self) -> Result<Vec<(String, String)>, String> {
+        let ids = self.without_config(&["ps", "--all", "--quiet"]).await?;
+        let ids = String::from_utf8_lossy(&ids).to_string();
+        if ids.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        let mut cmd = docker();
+        cmd.args(["inspect", "--format"])
+            .arg(r#"{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name .Destination}}{{end}}{{end}}"#)
+            .args(ids.split_whitespace());
+        Ok(pairs(&output(cmd, None, TIMEOUT).await?).collect())
     }
 
     pub async fn services(&self) -> Result<Vec<ServiceReport>, String> {
@@ -122,18 +155,32 @@ impl Compose {
     }
 
     fn command(&self, dir: &Path) -> Command {
-        let mut cmd = Command::new("docker");
+        let mut cmd = docker();
         cmd.args(["compose", "-p", &self.project]).current_dir(dir);
-        // Variables of the agent would override those of the app
-        cmd.env_clear().envs(std::env::vars_os().filter(|(k, _)| {
-            let k = k.to_string_lossy();
-            k == "PATH" || k == "HOME" || k == "XDG_RUNTIME_DIR" || k.starts_with("DOCKER_")
-        }));
         cmd
     }
 }
 
-async fn output(
+pub fn docker() -> Command {
+    let mut cmd = Command::new("docker");
+    // Variables of the agent would override those of the app
+    cmd.env_clear().envs(std::env::vars_os().filter(|(k, _)| {
+        let k = k.to_string_lossy();
+        k == "PATH" || k == "HOME" || k == "XDG_RUNTIME_DIR" || k.starts_with("DOCKER_")
+    }));
+    cmd
+}
+
+fn pairs(text: &[u8]) -> impl Iterator<Item = (String, String)> {
+    String::from_utf8_lossy(text)
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+pub async fn output(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
