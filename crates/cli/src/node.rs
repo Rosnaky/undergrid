@@ -147,7 +147,9 @@ async fn nodes(client: &mut Client) -> Result<Vec<NodeInfo>, Error> {
 
 fn connect(node: &NodeInfo, token: &AddToken) -> Result<Client, Error> {
     let endpoint = Endpoint::from_shared(format!("http://{}:{}", node.ip_address, node.port))?
-        .connect_timeout(Duration::from_secs(3));
+        .connect_timeout(Duration::from_secs(3))
+        // Notices a node that disappears during the download
+        .http2_keep_alive_interval(Duration::from_secs(10));
     Ok(NodeAgentClient::with_interceptor(
         endpoint.connect_lazy(),
         token.clone(),

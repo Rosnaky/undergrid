@@ -203,7 +203,7 @@ jobs:
           # Running an older merge again must not make it the latest release
           last=$(gh release view --json tagName --jq .tagName || true)
           latest=true
-          if [ -n "$last" ] && ! git merge-base --is-ancestor "$last" HEAD; then
+          if [ -n "$last" ] && ! git merge-base --is-ancestor "${last#build-}" HEAD; then
             latest=false
           fi
           gh release create "build-$(git rev-parse --short=12 HEAD)" undergrid-*.tar.gz --target "$GITHUB_SHA" --notes "" --latest="$latest"
