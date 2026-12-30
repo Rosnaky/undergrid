@@ -1,0 +1,199 @@
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use tokio::{fs, process::Command};
+
+use crate::client::{client_pool::ClientPool, ping};
+
+pub const VERSION: &str = match option_env!("UNDERGRID_VERSION") {
+    Some(version) => version,
+    None => "dev",
+};
+const RELEASES: &str = "https://github.com/Rosnaky/undergrid/releases/latest/download";
+const TRIAL: Duration = Duration::from_secs(20);
+
+/// Folder with the versions, set by launcher.sh
+pub fn bin_dir() -> Option<PathBuf> {
+    std::env::var_os("UNDERGRID_BIN").map(PathBuf::from)
+}
+
+pub fn releases() -> String {
+    std::env::var("UNDERGRID_RELEASES").unwrap_or_else(|_| RELEASES.to_string())
+}
+
+/// Download the latest version. Returns None if it is already running
+pub async fn download(bin: &Path, releases: &str) -> Result<Option<String>, String> {
+    let dir = bin.join("download");
+    let _ = fs::remove_dir_all(&dir).await;
+    fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+
+    let archive = dir.join("undergrid.tar.gz");
+    let url = format!("{}/undergrid-{}.tar.gz", releases, std::env::consts::ARCH);
+    let mut curl = Command::new("curl");
+    curl.args([
+        "-fsSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "600",
+        "-o",
+    ]);
+    run(curl.arg(&archive).arg(&url)).await?;
+    run(Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&dir))
+    .await?;
+    fs::remove_file(&archive).await.map_err(|e| e.to_string())?;
+
+    // Also shows that both run on this machine
+    let version = version_of(&dir.join("agent")).await?;
+    if version_of(&dir.join("cli")).await? != version {
+        return Err("The release has an agent and a CLI of different versions".to_string());
+    }
+    if version == VERSION {
+        let _ = fs::remove_dir_all(&dir).await;
+        return Ok(None);
+    }
+    Ok(Some(version))
+}
+
+/// Let the launcher use the downloaded version at the next start
+pub async fn install(bin: &Path) -> Result<(), String> {
+    let next = bin.join("next");
+    let _ = fs::remove_dir_all(&next).await;
+    fs::rename(bin.join("download"), next)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Keep a new version if it still answers after a while, otherwise the launcher goes back
+pub async fn finish_trial(bin: &Path, pool: &ClientPool, addr: &str) {
+    let trial = bin.join("trial");
+    if !trial.exists() {
+        return;
+    }
+    tokio::time::sleep(TRIAL).await;
+    if let Err(e) = ping(pool, addr).await {
+        tracing::error!("The new version does not answer: {}", e);
+        std::process::exit(1);
+    }
+    match fs::remove_file(&trial).await {
+        Ok(()) => tracing::info!(version = VERSION, "Update finished"),
+        Err(e) => tracing::error!("Failed to finish the update: {}", e),
+    }
+}
+
+async fn version_of(binary: &Path) -> Result<String, String> {
+    let output = run(Command::new(binary).arg("--version")).await?;
+    // "agent <version>"
+    output
+        .split_whitespace()
+        .nth(1)
+        .map(String::from)
+        .ok_or_else(|| format!("{} has no version", binary.display()))
+}
+
+async fn run(command: &mut Command) -> Result<String, String> {
+    let name = command.as_std().get_program().to_string_lossy().to_string();
+    let output = command
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("Could not run {}: {}", name, e))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{} failed: {}", name, error.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    fn script(path: &Path, text: &str) {
+        fs::write(path, format!("#!/bin/sh\n{}\n", text)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn release(dir: &Path, agent: &str, cli: &str) -> String {
+        fs::create_dir_all(dir).unwrap();
+        script(&dir.join("agent"), agent);
+        script(&dir.join("cli"), cli);
+        let archive = format!("undergrid-{}.tar.gz", std::env::consts::ARCH);
+        let status = Command::new("tar")
+            .args(["-czf", &archive, "agent", "cli"])
+            .current_dir(dir)
+            .status();
+        assert!(status.unwrap().success());
+        format!("file://{}", dir.display())
+    }
+
+    #[tokio::test]
+    async fn only_working_new_versions_are_installed() {
+        let root = std::env::temp_dir().join(format!("undergrid-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("bin");
+        let (new, same) = ("echo agent v2", format!("echo agent {}", VERSION));
+
+        let url = release(&root.join("same"), &same, &same);
+        assert_eq!(download(&bin, &url).await, Ok(None));
+        let url = release(&root.join("broken"), "exit 1", new);
+        assert!(download(&bin, &url).await.is_err());
+        let url = release(&root.join("mixed"), new, &same);
+        assert!(download(&bin, &url).await.is_err());
+        assert!(download(&bin, "file:///missing").await.is_err());
+        assert!(!bin.join("next").exists());
+
+        let url = release(&root.join("new"), new, new);
+        assert_eq!(download(&bin, &url).await, Ok(Some("v2".to_string())));
+        install(&bin).await.unwrap();
+        assert!(bin.join("next/agent").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn launcher_goes_back_if_the_new_version_fails() {
+        let home = std::env::temp_dir().join(format!("undergrid-{}", uuid::Uuid::new_v4()));
+        let bin = home.join(".undergrid/bin");
+        let add = |dir: &str, version: &str| {
+            fs::create_dir_all(bin.join(dir)).unwrap();
+            script(
+                &bin.join(dir).join("agent"),
+                &format!("echo {} $1", version),
+            );
+        };
+        let start = || {
+            let launcher = concat!(env!("CARGO_MANIFEST_DIR"), "/../../launcher.sh");
+            let output = Command::new(launcher).arg("x").env("HOME", &home).output();
+            String::from_utf8(output.unwrap().stdout).unwrap()
+        };
+
+        add("current", "v1");
+        assert_eq!(start(), "v1 x\n");
+        add("next", "v2");
+        assert_eq!(start(), "v2 x\n");
+        // Stopped before the trial was over
+        assert_eq!(start(), "v1 x\n");
+        assert_eq!(start(), "v1 x\n");
+
+        add("next", "v3");
+        assert_eq!(start(), "v3 x\n");
+        fs::remove_file(bin.join("trial")).unwrap();
+        assert_eq!(start(), "v3 x\n");
+
+        // Power cut in the middle of a switch
+        add("next", "v4");
+        fs::remove_dir_all(bin.join("previous")).unwrap();
+        fs::rename(bin.join("current"), bin.join("previous")).unwrap();
+        assert_eq!(start(), "v4 x\n");
+        assert_eq!(start(), "v3 x\n");
+        fs::remove_dir_all(home).unwrap();
+    }
+}

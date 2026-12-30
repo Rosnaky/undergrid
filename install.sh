@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds Undergrid and runs the agent as a service. Run it again to update.
+# Builds Undergrid and runs the agent as a service. Later versions come with 'undergrid node update'.
 # Options are passed to the agent, e.g. ./install.sh --port 7070 --bind 127.0.0.1
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -16,13 +16,13 @@ has() {
 install_packages() {
     if has apt-get; then
         sudo apt-get update
-        sudo apt-get install -y protobuf-compiler build-essential openssl
+        sudo apt-get install -y protobuf-compiler build-essential openssl curl
     elif has dnf; then
-        sudo dnf install -y protobuf-compiler protobuf-devel gcc openssl
+        sudo dnf install -y protobuf-compiler protobuf-devel gcc openssl curl
     elif has pacman; then
-        sudo pacman -S --needed --noconfirm protobuf base-devel openssl
+        sudo pacman -S --needed --noconfirm protobuf base-devel openssl curl
     else
-        fail "Install protoc, a C compiler and openssl first"
+        fail "Install protoc, a C compiler, openssl and curl first"
     fi
 }
 
@@ -30,7 +30,7 @@ install_packages() {
 [ -d /run/systemd/system ] || fail "This needs systemd. On WSL, set systemd=true under [boot] in /etc/wsl.conf and run 'wsl --shutdown'"
 has cargo || fail "Install Rust first: https://rustup.rs"
 has docker || fail "Install Docker first: https://docs.docker.com/engine/install"
-has protoc && has cc && has openssl || install_packages
+has protoc && has cc && has openssl && has curl || install_packages
 docker compose version > /dev/null 2>&1 || fail "Install the Docker Compose plugin first"
 docker info > /dev/null 2>&1 || fail "Docker is not running, or $USER may not use it"
 
@@ -41,6 +41,8 @@ if [ $# -eq 0 ] && [ -f "$service" ]; then
     set -- "${options[@]}"
 fi
 
+UNDERGRID_VERSION=$(git rev-parse --short=12 HEAD 2> /dev/null || echo dev)
+export UNDERGRID_VERSION
 cargo build --release --locked -p agent -p cli
 # Finds wrong options before they end up in the service
 target/release/agent "$@" --help > /dev/null
@@ -60,8 +62,13 @@ if [[ " $* " != *" --bind"* ]] && has tailscale; then
     wait_for_tailscale="ExecStartPre=/bin/sh -c 'until tailscale ip -4; do sleep 2; done'"
 fi
 
-sudo install -m 755 target/release/agent /usr/local/bin/undergrid-agent
-sudo install -m 755 target/release/cli /usr/local/bin/undergrid
+# Owned by the user so that the agent can update itself
+bin=$HOME/.undergrid/bin
+mkdir -p "$bin/current"
+rm -rf "$bin/next" "$bin/trial"
+install -m 755 target/release/agent target/release/cli "$bin/current"
+sudo install -m 755 launcher.sh /usr/local/bin/undergrid-agent
+sudo ln -sf "$bin/current/cli" /usr/local/bin/undergrid
 sudo tee "$service" > /dev/null << UNIT
 [Unit]
 Description=Undergrid node

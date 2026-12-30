@@ -18,6 +18,7 @@ use agent::{
     orchestrator::Orchestrator,
     server::node_agent::NodeAgentService,
     system::SystemSnapshot,
+    update,
 };
 use clap::Parser;
 use mesh::{
@@ -30,7 +31,7 @@ use tokio::{signal, sync::RwLock};
 use tonic::service::interceptor::InterceptedService;
 
 #[derive(Parser)]
-#[command(name = "agent")]
+#[command(name = "agent", version = update::VERSION)]
 #[command(about = "Undergrid Node Agent")]
 struct Args {
     #[arg(long, default_value_t = 7070)]
@@ -153,6 +154,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
             .serve(addr),
     );
+
+    if let Some(bin) = update::bin_dir() {
+        let pool = Arc::clone(&client_pool);
+        tokio::spawn(async move {
+            update::finish_trial(&bin, &pool, &format!("http://{}", addr)).await;
+        });
+    }
 
     let disc_state = Arc::clone(&state);
     let disc_pool = Arc::clone(&client_pool);

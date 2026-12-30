@@ -18,7 +18,7 @@ cd undergrid
 ./install.sh
 ```
 
-This installs what the build needs, like `protobuf-compiler`, builds Undergrid, starts the agent as a service and installs the `undergrid` command. The agent also starts at boot. To update, run `git pull` and `./install.sh` again. It keeps the options of the last install, and running apps are not stopped.
+This installs what the build needs, like `protobuf-compiler`, builds Undergrid, starts the agent as a service and installs the `undergrid` command. The agent also starts at boot. You can delete the repository afterwards.
 
 The first machine creates a token in `~/.undergrid/token`. **Copy it to the other machines before you install there**, since requests without it are rejected. [Adding a machine](#adding-a-machine) has all the steps. Anyone with the token can run containers on all nodes.
 
@@ -33,8 +33,20 @@ See what the agent does with `journalctl -u undergrid -f`. To uninstall it
 ```
 sudo systemctl disable --now undergrid
 sudo rm /etc/systemd/system/undergrid.service /usr/local/bin/undergrid /usr/local/bin/undergrid-agent
+rm -r ~/.undergrid/bin
 ```
 This does not stop running apps, so remove those first.
+
+### Updating
+Every merge to `main` is published as a release. Update all nodes, or only one, from any machine with the `undergrid` command
+```
+undergrid --node http://<NODE_IP>:7070 node list
+undergrid --node http://<NODE_IP>:7070 node update [hostname]
+```
+
+Nodes are updated one after another, and running apps are not stopped. If a new version does not work, the node goes back to the old one and the remaining nodes are not updated. A node that is running a task refuses, so try again later.
+
+There are only releases for x86-64. On other machines, or to install your own changes, run `./install.sh` in the repository again. It keeps the options of the last install. Nodes from before this command existed also need that once.
 
 ### Adding a machine
 From a fresh Ubuntu, Debian or WSL to a node of your cluster. On WSL, first put `systemd=true` under `[boot]` in `/etc/wsl.conf` and run `wsl --shutdown` in Windows.

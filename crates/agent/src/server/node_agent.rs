@@ -9,12 +9,13 @@ use mesh::undergrid::{
     AppendEntriesResponse, AssignAppRequest, AssignAppResponse, ChangeAppRequest,
     ChangeAppResponse, DeployAppRequest, DispatchTaskRequest, DispatchTaskResponse,
     ForgetNodeRequest, ForgetNodeResponse, GetAppLogsRequest, GetAppLogsResponse, GetAppsRequest,
-    GetAppsResponse, GetJobStatusRequest, GetJobStatusResponse, HeartbeatRequest,
-    HeartbeatResponse, MoveAppRequest, MoveAppResponse, PingRequest, PingResponse,
-    PullVolumeRequest, PushVolumeResponse, ReceiveAppResponse, RegisterRequest, RegisterResponse,
-    RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest, ReplicateJobsResponse,
-    ReportTaskResultRequest, ReportTaskResultResponse, SubmitJobRequest, SubmitJobResponse,
-    VolumeData, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
+    GetAppsResponse, GetJobStatusRequest, GetJobStatusResponse, GetNodesRequest, GetNodesResponse,
+    HeartbeatRequest, HeartbeatResponse, MoveAppRequest, MoveAppResponse, PingRequest,
+    PingResponse, PullVolumeRequest, PushVolumeResponse, ReceiveAppResponse, RegisterRequest,
+    RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest,
+    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, SubmitJobRequest,
+    SubmitJobResponse, UpdateNodeRequest, UpdateNodeResponse, VolumeData, VoteRequest,
+    VoteResponse, node_agent_server::NodeAgent,
 };
 use raft::{DataVersion, RaftMessage, Role};
 use runtime::{
@@ -22,7 +23,7 @@ use runtime::{
     job::{Job, JobSpec},
     task::{Task, TaskId, TaskOutput, TaskSpec},
 };
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -36,11 +37,15 @@ use crate::{
     node::state::NodeState,
     orchestrator::{Orchestrator, orchestrator_error::OrchestratorError, task_key},
     system::SystemSnapshot,
+    update,
 };
 
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPORT_ATTEMPTS: u32 = 30;
 const REPORT_RETRY_DELAY: Duration = Duration::from_secs(1);
+const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
+
+static UPDATING: Mutex<()> = Mutex::const_new(());
 
 #[derive(Clone)]
 pub struct NodeAgentService {
@@ -155,6 +160,7 @@ impl NodeAgent for NodeAgentService {
         Ok(Response::new(PingResponse {
             node_id: state.raft.node_id.clone(),
             uptime_secs: state.uptime_secs(),
+            version: update::VERSION.to_string(),
         }))
     }
 
@@ -452,6 +458,59 @@ impl NodeAgent for NodeAgentService {
             success: error.is_empty(),
             error,
         }))
+    }
+
+    async fn get_nodes(
+        &self,
+        _request: Request<GetNodesRequest>,
+    ) -> Result<Response<GetNodesResponse>, Status> {
+        // This node is the last one
+        let nodes = self.state.read().await.members();
+        Ok(Response::new(GetNodesResponse { nodes }))
+    }
+
+    async fn update_node(
+        &self,
+        _request: Request<UpdateNodeRequest>,
+    ) -> Result<Response<UpdateNodeResponse>, Status> {
+        let bin = update::bin_dir().ok_or_else(|| {
+            Status::failed_precondition("this node was not installed with install.sh")
+        })?;
+        let updating = UPDATING
+            .try_lock()
+            .map_err(|_| Status::unavailable("it is already updating"))?;
+        let Some(version) = update::download(&bin, &update::releases())
+            .await
+            .map_err(Status::internal)?
+        else {
+            return Ok(Response::new(UpdateNodeResponse::default()));
+        };
+
+        // A restart must not interrupt copying data
+        let locks = self.state.read().await.all_app_locks();
+        let wait = async {
+            let mut held = Vec::new();
+            for lock in locks {
+                held.push(lock.lock_owned().await);
+            }
+            held
+        };
+        let held = tokio::time::timeout(BUSY_TIMEOUT, wait)
+            .await
+            .map_err(|_| Status::unavailable("the data of an app is being copied"))?;
+        if !self.state.read().await.running_tasks.is_empty() {
+            return Err(Status::unavailable("it is running a task"));
+        }
+        update::install(&bin).await.map_err(Status::internal)?;
+
+        tracing::info!(version, "Restarting with a new version");
+        tokio::spawn(async move {
+            let _held = (held, updating);
+            // Lets the response go out, the service starts the agent again
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            std::process::exit(0);
+        });
+        Ok(Response::new(UpdateNodeResponse { version }))
     }
 
     async fn dispatch_task(

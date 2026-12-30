@@ -6,3 +6,4 @@ pub mod node;
 pub mod orchestrator;
 pub mod server;
 pub mod system;
+pub mod update;

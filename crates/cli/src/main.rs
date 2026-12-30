@@ -1,12 +1,13 @@
 mod app;
 mod job;
+mod node;
 
 use clap::{Parser, Subcommand};
 use mesh::{
     auth::{AddToken, Token},
     undergrid::{
-        ForgetNodeRequest, GetJobStatusRequest, JobStatus as ProtoJobStatus, SubmitJobRequest,
-        TaskSpec, node_agent_client::NodeAgentClient,
+        GetJobStatusRequest, JobStatus as ProtoJobStatus, SubmitJobRequest, TaskSpec,
+        node_agent_client::NodeAgentClient,
     },
 };
 use tonic::transport::Endpoint;
@@ -28,20 +29,11 @@ enum Commands {
     App(app::AppCommands),
     /// Manage nodes
     #[command(subcommand)]
-    Node(NodeCommands),
-}
-
-#[derive(Subcommand)]
-enum NodeCommands {
-    /// Remove a node that is gone for good, so that the others can continue
-    Remove {
-        /// Hostname or node ID
-        node: String,
-    },
+    Node(node::NodeCommands),
 }
 
 #[derive(Parser)]
-#[command(name = "undergrid", about = "Undergrid CLI")]
+#[command(name = "undergrid", version = option_env!("UNDERGRID_VERSION").unwrap_or("dev"), about = "Undergrid CLI")]
 struct Cli {
     #[arg(short, long)]
     node: String,
@@ -134,19 +126,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);
             app::run(command, &mut client, &secret).await?;
         }
-        Commands::Node(NodeCommands::Remove { node }) => {
-            let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);
-            let response = client
-                .forget_node(ForgetNodeRequest { node: node.clone() })
-                .await?
-                .into_inner();
-
-            if response.success {
-                println!("Node '{}' removed", node);
-            } else {
-                eprintln!("Node not removed: {}", response.error);
-                std::process::exit(1);
-            }
+        Commands::Node(command) => {
+            let mut client =
+                NodeAgentClient::with_interceptor(endpoint.connect().await?, token.clone());
+            node::run(command, &mut client, &token).await?;
         }
     }
 
