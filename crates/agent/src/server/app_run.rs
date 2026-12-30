@@ -37,6 +37,8 @@ impl NodeAgentService {
         tracing::info!(app = %req.app_id, place = ?req.place, "Running a command");
         match &req.place {
             Some(Place::Service(service)) => {
+                // Docker refuses while the containers are paused for a copy
+                drop(self.lock_app(&req.app_id).await?);
                 let (_, data) = self.app_here(&req.app_id).await?;
                 run::run_in_service(data.exec(service, &req.command), &req.input).await
             }

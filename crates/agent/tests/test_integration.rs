@@ -3485,9 +3485,11 @@ volumes: {data: {}}
     assert!(error.unwrap_err().contains("Unknown volume"));
     let lock = nodes[old].state.write().await.app_lock("test");
     let lock = lock.lock_owned().await;
-    let waiting = run(data_volume(), "ls");
-    let result = tokio::time::timeout(Duration::from_secs(2), waiting).await;
-    assert!(result.is_err(), "Ran during a copy");
+    for place in [web_service(), data_volume()] {
+        let waiting = run(place, "ls");
+        let result = tokio::time::timeout(Duration::from_secs(2), waiting).await;
+        assert!(result.is_err(), "Ran during a copy");
+    }
     drop(lock);
 
     // Settings that were changed meanwhile are not overwritten
