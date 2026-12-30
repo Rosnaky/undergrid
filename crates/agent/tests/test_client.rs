@@ -170,6 +170,7 @@ async fn append_entries_accepted() {
         .append_entries(Request::new(AppendEntriesRequest {
             leader_id: "leader-1".to_string(),
             term: 1,
+            data_version: None,
         }))
         .await
         .unwrap()
@@ -193,6 +194,7 @@ async fn append_entries_rejected_stale_term() {
         .append_entries(Request::new(AppendEntriesRequest {
             leader_id: "old-leader".to_string(),
             term: 3,
+            data_version: None,
         }))
         .await
         .unwrap()

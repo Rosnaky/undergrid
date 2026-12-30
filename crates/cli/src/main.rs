@@ -1,3 +1,4 @@
+mod app;
 mod job;
 
 use clap::{Parser, Subcommand};
@@ -22,6 +23,9 @@ enum Commands {
         /// Job ID
         job_id: String,
     },
+    /// Run docker-compose projects
+    #[command(subcommand)]
+    App(app::AppCommands),
     /// Manage nodes
     #[command(subcommand)]
     Node(NodeCommands),
@@ -49,7 +53,8 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let token = AddToken(Token::load()?);
+    let secret = Token::load()?;
+    let token = AddToken(secret.clone());
     let endpoint = Endpoint::from_shared(cli.node)?;
 
     match cli.command {
@@ -124,6 +129,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("Job '{}' not found", job_id);
             }
+        }
+        Commands::App(command) => {
+            let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);
+            app::run(command, &mut client, &secret).await?;
         }
         Commands::Node(NodeCommands::Remove { node }) => {
             let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);

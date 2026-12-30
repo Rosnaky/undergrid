@@ -123,17 +123,19 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
         }
 
         // Send heartbeat requests
-        let heartbeat_msgs = {
+        let (heartbeat_msgs, data_version) = {
             let s = state.read().await;
             // A new term may have started since the check
             if !matches!(s.raft.role, Role::Leader) {
                 return;
             }
-            s.raft
+            let msgs = s
+                .raft
                 .peers
                 .iter()
                 .map(|peer| (peer.addr().clone(), s.raft.term, s.raft.node_id.clone()))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (msgs, s.raft.data_version)
         };
 
         let mut heartbeat_futures = vec![];
@@ -143,7 +145,7 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
             heartbeat_futures.push(tokio::spawn(async move {
                 (
                     to.clone(),
-                    send_append_entries(&pool, &to, leader_id, term).await,
+                    send_append_entries(&pool, &to, leader_id, term, data_version).await,
                 )
             }));
         }
@@ -260,7 +262,9 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
                 all_dispatches.push((job_id.clone(), spec.clone(), node_id.clone()));
             }
         }
-        if !all_dispatches.is_empty() {
+        let nodes = s.free_resources();
+        let placed = s.orchestrator.place_apps(&nodes);
+        if placed || !all_dispatches.is_empty() {
             s.raft.bump_data_version();
             if let Err(e) = s.save() {
                 tracing::error!("Could not save state, not dispatching: {}", e);

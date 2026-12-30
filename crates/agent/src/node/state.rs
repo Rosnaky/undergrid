@@ -1,10 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use mesh::undergrid::{JobSnapshot, ReplicateJobsRequest};
+use mesh::undergrid::{AppReport, JobSnapshot, ReplicateJobsRequest};
 use raft::{DataVersion, RaftNode};
 use runtime::job::Job;
 use scheduler::NodeResources;
@@ -20,12 +20,15 @@ pub struct NodeState {
     pub last_snapshot: Option<SystemSnapshot>,
     pub peer_resources: HashMap<String, SystemSnapshot>, // node_id -> latest snapshot
     pub running_tasks: Vec<String>,
+    pub app_reports: HashMap<String, AppReport>, // app_id -> latest report
+    pub synced: bool,                            // has the leader's jobs and apps
     pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
-    pub replicating: HashSet<String>,             // node_ids being updated
+    pub replicating: HashSet<String>,            // node_ids being updated
     pub cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
     storage: Option<Storage>,
+    data_dir: PathBuf,
 }
 
 impl NodeState {
@@ -44,12 +47,15 @@ impl NodeState {
             last_snapshot: None,
             peer_resources: HashMap::new(),
             running_tasks: Vec::new(),
+            app_reports: HashMap::new(),
+            synced: false,
             replicated: HashMap::new(),
             replicating: HashSet::new(),
             cluster_id: None,
             raft: RaftNode::new(node_id.clone(), Vec::new()),
             orchestrator,
             storage: None,
+            data_dir: std::env::temp_dir(),
         }
     }
 
@@ -63,10 +69,15 @@ impl NodeState {
                 .map(Job::try_from)
                 .collect::<Result<_, _>>()
                 .map_err(io::Error::other)?;
-            self.orchestrator.restore(jobs);
+            self.orchestrator.restore(jobs, request.apps);
         }
         self.storage = Some(storage);
+        self.data_dir = dir.to_path_buf();
         Ok(())
+    }
+
+    pub fn apps_dir(&self) -> PathBuf {
+        self.data_dir.join(format!("apps-{}", self.port))
     }
 
     /// Must succeed before other nodes rely on the state
@@ -91,6 +102,7 @@ impl NodeState {
                 .values()
                 .map(JobSnapshot::from)
                 .collect(),
+            apps: self.orchestrator.apps.values().cloned().collect(),
         }
     }
 
@@ -135,7 +147,8 @@ impl NodeState {
                         .disk
                         .disk_available_bytes
                         .min(snapshot.disk.disk_total_bytes.saturating_sub(disk)),
-                    available_gpu: 0,
+                    // Apps can share a GPU
+                    available_gpu: snapshot.gpu as u32,
                 }
             })
             .collect()
