@@ -471,7 +471,7 @@ impl NodeAgent for NodeAgentService {
 
     async fn update_node(
         &self,
-        _request: Request<UpdateNodeRequest>,
+        request: Request<UpdateNodeRequest>,
     ) -> Result<Response<UpdateNodeResponse>, Status> {
         let bin = update::bin_dir().ok_or_else(|| {
             Status::failed_precondition("this node was not installed with install.sh")
@@ -479,7 +479,8 @@ impl NodeAgent for NodeAgentService {
         let updating = UPDATING
             .try_lock()
             .map_err(|_| Status::unavailable("it is already updating"))?;
-        let Some(version) = update::download(&bin, &update::releases())
+        let commit = request.into_inner().commit;
+        let Some(version) = update::download(&bin, &update::releases(), &commit)
             .await
             .map_err(Status::internal)?
         else {

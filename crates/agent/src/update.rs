@@ -12,7 +12,10 @@ pub const VERSION: &str = match option_env!("UNDERGRID_VERSION") {
     Some(version) => version,
     None => "dev",
 };
-const RELEASES: &str = "https://github.com/Rosnaky/undergrid/releases/latest/download";
+const RELEASES: &str = "https://github.com/Rosnaky/undergrid/releases";
+const COMMITS: &str = "https://api.github.com/repos/Rosnaky/undergrid/commits";
+/// Length of the commit in the name of a release
+const COMMIT_LEN: usize = 12;
 const TRIAL: Duration = Duration::from_secs(20);
 
 /// Folder with the versions, set by bootloader.sh
@@ -24,14 +27,38 @@ pub fn releases() -> String {
     std::env::var("UNDERGRID_RELEASES").unwrap_or_else(|_| RELEASES.to_string())
 }
 
-/// Download the latest version. Returns None if it is already running
-pub async fn download(bin: &Path, releases: &str) -> Result<Option<String>, String> {
+/// Folder of the release of a commit, or of the latest one
+async fn release_path(commit: &str) -> Result<String, String> {
+    if commit.is_empty() {
+        return Ok("latest/download".to_string());
+    }
+    if !(7..=40).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("a commit has 7 to 40 characters, 0-9 and a-f".to_string());
+    }
+    let mut commit = commit.to_lowercase();
+    if commit.len() < COMMIT_LEN {
+        let mut curl = Command::new("curl");
+        curl.args(["-fsSL", "--max-time", "20"])
+            .args(["-H", "Accept: application/vnd.github.sha"])
+            .arg(format!("{}/{}", COMMITS, commit));
+        commit = run(&mut curl)
+            .await
+            .map_err(|e| format!("commit {} not found, {}", commit, e))?;
+    }
+    let commit = commit.get(..COMMIT_LEN).ok_or("GitHub sent no commit")?;
+    Ok(format!("download/build-{}", commit))
+}
+
+/// Download the version of a commit, or the latest one. Returns None if it is already running
+pub async fn download(bin: &Path, releases: &str, commit: &str) -> Result<Option<String>, String> {
+    let release = release_path(commit).await?;
     let dir = bin.join("download");
     let _ = fs::remove_dir_all(&dir).await;
     fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
 
     let archive = dir.join("undergrid.tar.gz");
-    let url = format!("{}/undergrid-{}.tar.gz", releases, std::env::consts::ARCH);
+    let arch = std::env::consts::ARCH;
+    let url = format!("{}/{}/undergrid-{}.tar.gz", releases, release, arch);
     let mut curl = Command::new("curl");
     curl.args([
         "-fsSL",
@@ -41,7 +68,15 @@ pub async fn download(bin: &Path, releases: &str) -> Result<Option<String>, Stri
         "600",
         "-o",
     ]);
-    run(curl.arg(&archive).arg(&url)).await?;
+    run(curl.arg(&archive).arg(&url)).await.map_err(|e| {
+        if commit.is_empty() {
+            return e;
+        }
+        format!(
+            "no release of commit {}, only merges to main have one: {}",
+            commit, e
+        )
+    })?;
     run(Command::new("tar")
         .arg("-xzf")
         .arg(&archive)
@@ -124,6 +159,8 @@ mod tests {
     }
 
     fn release(dir: &Path, agent: &str, cli: &str) -> String {
+        let releases = format!("file://{}", dir.display());
+        let dir = &dir.join("latest/download");
         fs::create_dir_all(dir).unwrap();
         script(&dir.join("agent"), agent);
         script(&dir.join("cli"), cli);
@@ -133,7 +170,7 @@ mod tests {
             .current_dir(dir)
             .status();
         assert!(status.unwrap().success());
-        format!("file://{}", dir.display())
+        releases
     }
 
     #[tokio::test]
@@ -143,18 +180,32 @@ mod tests {
         let (new, same) = ("echo agent v2", format!("echo agent {}", VERSION));
 
         let url = release(&root.join("same"), &same, &same);
-        assert_eq!(download(&bin, &url).await, Ok(None));
+        assert_eq!(download(&bin, &url, "").await, Ok(None));
         let url = release(&root.join("broken"), "exit 1", new);
-        assert!(download(&bin, &url).await.is_err());
+        assert!(download(&bin, &url, "").await.is_err());
         let url = release(&root.join("mixed"), new, &same);
-        assert!(download(&bin, &url).await.is_err());
-        assert!(download(&bin, "file:///missing").await.is_err());
+        assert!(download(&bin, &url, "").await.is_err());
+        assert!(download(&bin, "file:///missing", "").await.is_err());
         assert!(!bin.join("next").exists());
 
         let url = release(&root.join("new"), new, new);
-        assert_eq!(download(&bin, &url).await, Ok(Some("v2".to_string())));
+        assert_eq!(download(&bin, &url, "").await, Ok(Some("v2".to_string())));
         install(&bin).await.unwrap();
         assert!(bin.join("next/agent").exists());
+
+        let commit = "0123456789abcdef";
+        assert!(download(&bin, &url, commit).await.is_err());
+        fs::create_dir_all(root.join("new/download")).unwrap();
+        fs::rename(
+            root.join("new/latest/download"),
+            root.join("new/download/build-0123456789ab"),
+        )
+        .unwrap();
+        let found = download(&bin, &url, commit).await;
+        assert_eq!(found, Ok(Some("v2".to_string())));
+        for invalid in ["abc", "../../../../other", "main-branch"] {
+            assert!(release_path(invalid).await.is_err());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

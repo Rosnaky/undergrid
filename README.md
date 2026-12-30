@@ -42,7 +42,9 @@ Every merge to `main` is published as a release. Update all nodes, or only one, 
 ```
 undergrid --node http://<NODE_IP>:7070 node list
 undergrid --node http://<NODE_IP>:7070 node update [hostname]
+undergrid --node http://<NODE_IP>:7070 node update [hostname] --commit <hash>
 ```
+With `--commit` they get the version of that commit instead of the latest one, for example to go back. It has to be a commit on `main`. The next `node update` without it installs the latest version again.
 
 Nodes are updated one after another, and running apps are not stopped. If a new version does not work, the bootloader goes back to the old one and the remaining nodes are not updated. A node that is running a task refuses, so try again later.
 

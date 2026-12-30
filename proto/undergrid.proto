@@ -221,7 +221,10 @@ message GetNodesResponse {
     repeated NodeInfo nodes = 1;
 }
 
-message UpdateNodeRequest {}
+message UpdateNodeRequest {
+    // The latest release if empty
+    string commit = 1;
+}
 
 message UpdateNodeResponse {
     // The node restarts with this version, empty if it already runs it

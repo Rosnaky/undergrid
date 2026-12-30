@@ -24,6 +24,9 @@ pub enum NodeCommands {
     Update {
         /// Hostname or node ID
         node: Option<String>,
+        /// Use the release of this commit, also to go back to an older version
+        #[arg(long)]
+        commit: Option<String>,
     },
     /// Remove a node that is gone for good, so that the others can continue
     Remove {
@@ -48,7 +51,8 @@ pub async fn run(
                 println!("{} ({}): {}", node.hostname, node.ip_address, state);
             }
         }
-        NodeCommands::Update { node: name } => {
+        NodeCommands::Update { node: name, commit } => {
+            let commit = commit.unwrap_or_default();
             let mut nodes = nodes(client).await?;
             if let Some(name) = name {
                 nodes.retain(|n| n.hostname == name || n.node_id == name);
@@ -60,7 +64,7 @@ pub async fn run(
             }
             let mut skipped = false;
             for node in nodes {
-                skipped |= !update(&node, token).await?;
+                skipped |= !update(&node, token, &commit).await?;
             }
             if skipped {
                 std::process::exit(1);
@@ -82,7 +86,7 @@ pub async fn run(
 }
 
 /// Returns false if the node did not start the update
-async fn update(node: &NodeInfo, token: &AddToken) -> Result<bool, Error> {
+async fn update(node: &NodeInfo, token: &AddToken, commit: &str) -> Result<bool, Error> {
     let name = &node.hostname;
     let mut client = connect(node, token)?;
     if ping(&mut client).await.is_none() {
@@ -90,7 +94,10 @@ async fn update(node: &NodeInfo, token: &AddToken) -> Result<bool, Error> {
         return Ok(false);
     }
     println!("{}: downloading...", name);
-    let version = match client.update_node(UpdateNodeRequest {}).await {
+    let request = UpdateNodeRequest {
+        commit: commit.to_string(),
+    };
+    let version = match client.update_node(request).await {
         Ok(response) => response.into_inner().version,
         Err(e) if e.code() == Code::Unimplemented => {
             eprintln!("{}: too old for this, run ./install.sh there once", name);
@@ -102,7 +109,7 @@ async fn update(node: &NodeInfo, token: &AddToken) -> Result<bool, Error> {
         }
     };
     if version.is_empty() {
-        println!("{}: already up to date", name);
+        println!("{}: already has this version", name);
         return Ok(true);
     }
 
