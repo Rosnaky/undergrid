@@ -3,41 +3,131 @@ An easy to use locally hostable decentralized cloud capable of running on hetero
 
 Every machine on the network runs the same binary. Nodes find each other over [Tailscale](https://tailscale.com) (or mDNS on one local network), elect a leader with Raft, and report their CPU, memory, and disk to that leader. Submit a job of Docker tasks to any node and the leader places each task on whichever machine fits it best, respecting the dependency graph between tasks.
 
-## Requirements
+## Installing
+Every machine needs Linux (or WSL) with systemd, and
 ```
 rust
 docker (with docker compose)
-protobuf-compiler
 tailscale (to connect more than one machine)
 ```
 
-## Cluster token
-All nodes and the CLI share one token, and requests without it are rejected. Create it once
+With more than one machine, join each of them to the same tailnet with `sudo tailscale up` first. Then
 ```
-mkdir -p ~/.undergrid
-(umask 077; openssl rand -hex 32 > ~/.undergrid/token)
+git clone https://github.com/Rosnaky/undergrid.git
+cd undergrid
+./install.sh
 ```
-Then copy `~/.undergrid/token` to every other machine. Anyone with the token can run containers on all nodes.
+
+This installs what the build needs, like `protobuf-compiler`, builds Undergrid, starts the agent as a service and installs the `undergrid` command. The agent also starts at boot. To update, run `git pull` and `./install.sh` again. It keeps the options of the last install, and running apps are not stopped.
+
+The first machine creates a token in `~/.undergrid/token`. **Copy it to the other machines before you install there**, since requests without it are rejected. Anyone with the token can run containers on all nodes.
+
+To use only one machine, or to try it without Tailscale, run `./install.sh --bind 127.0.0.1`.
+
+The commands below need the address of any node. `<NODE_IP>` is its Tailscale address (`tailscale ip -4`), or `127.0.0.1` without Tailscale. An alias saves typing
+```
+alias ug="undergrid --node http://$(tailscale ip -4):7070"
+```
+
+See what the agent does with `journalctl -u undergrid -f`. To uninstall it
+```
+sudo systemctl disable --now undergrid
+sudo rm /etc/systemd/system/undergrid.service /usr/local/bin/undergrid /usr/local/bin/undergrid-agent
+```
+This does not stop running apps, so remove those first.
+
+### Network
+The node listens only on the machine's Tailscale address, so it is not reachable from the local network or the internet. Every 10 seconds it looks for agents on the other online machines of the tailnet, on the same port.
 
 The token is not encrypted by Undergrid itself. Tailscale encrypts all traffic, so only use `--bind` on networks you trust. Nodes send the token to every online machine of the tailnet while looking for agents, so do not use a tailnet with machines of people you do not trust.
 
-## Running a node
-Clone the repository
-```
-git clone https://github.com/Rosnaky/undergrid.git
+With `--bind <IP>` nodes use this address instead and find each other over mDNS.
+
+## Running an app
+An app is a `docker-compose.yml` that keeps running, like a website with its database. All of its containers run on one node. Add an `undergrid.toml` next to it
+```toml
+[app]
+id = "pineventory"
+cpu_cores = 1.0
+memory_bytes = 1073741824
+disk_bytes = 5368709120
+gpu = false
+files = ["deploy/backup.sh", "config"]
 ```
 
-Join each machine to the same tailnet with `tailscale up`, then start a node on it. Use the same port on every machine.
+`files` lists the files and folders that the containers mount. They are sent to the node together with `docker-compose.yml` and `.env`, encrypted with the cluster token. Keep data in named volumes, other folders of the machine cannot be mounted. Images have to be in a registry, nodes do not build them.
 ```
-cargo run -p agent -- --port <PORT>
+undergrid --node http://<NODE_IP>:7070 app deploy path/to/folder
+undergrid --node http://<NODE_IP>:7070 app status
+undergrid --node http://<NODE_IP>:7070 app logs <app> [service]
 ```
 
-The node listens only on the machine's Tailscale address, so it is not reachable from the local network or the internet. Every 10 seconds it looks for agents on the other online machines of the tailnet. Joins and departures are managed through Raft consensus.
+Deploy again to update an app. This also pulls new images. `app stop`, `app start` and `app remove` do what they say, and the volumes stay on the node. An app also stays on its node when that node goes offline, since its data is there.
 
-Without Tailscale the node listens on `127.0.0.1`. This is handy for trying several nodes on one machine, each on its own port. To use another network, pass this machine's address on it with `--bind <IP>`. Such nodes find each other over mDNS.
+A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
 
-### Joining two clusters
-Two nodes that both have jobs or apps from before do not join, since one side would lose them. To join anyway, choose the node whose jobs and apps you can lose, stop its agent, delete `jobs-<PORT>.bin` and `raft-<PORT>.json` in its `~/.undergrid`, and start it again. The volumes of its apps are kept.
+If an app does not recover within 10 minutes, it moves to another node with enough room, together with its data. All of its services stop during the move. It does not go back to a node where it failed within the last day, and stays where it is if there is no other node.
+
+### Switching an existing app to Undergrid
+This is how [Pineventory](https://github.com/Rosnaky/pineventory) moves from plain `docker compose` to Undergrid on the same machine. Do it while this is the only node, so that the app is placed here.
+
+**1.** Copy the app to a new folder. The old one stays as it is, in case you want to go back.
+```
+mkdir -p ~/pineventory-undergrid/config
+cd ~/pineventory-undergrid
+cp ~/pineventory/docker-compose.yml ~/pineventory/.env .
+cp -r ~/pineventory/deploy .
+cp -r ~/pineventory/config/. config/
+```
+
+**2.** Add the `undergrid.toml` from above. In `docker-compose.yml`, change folders with data to named volumes and remove services you do not use, like a tunnel without a token. They would keep crashing, and the app would count as broken.
+```
+sed -i 's|- ./backups:/backups|- backups:/backups|' docker-compose.yml
+echo "  backups:" >> docker-compose.yml
+sed -i '/^  cloudflared:/,/^$/d' docker-compose.yml    # only without Cloudflare
+```
+
+**3.** Stop the old app and everything that starts it again. Do not add `-v` to `down`, it deletes the database.
+```
+sudo systemctl disable --now pineventory-update.timer
+cd ~/pineventory && docker compose down
+```
+
+**4.** Copy the database before the first start. Otherwise the bot starts with an empty one, creates a new Google Sheet and announces it on Discord. The names contain the port of the node and the `id` of the app.
+```
+docker volume create \
+  --label com.docker.compose.project=undergrid-7070-pineventory \
+  --label com.docker.compose.volume=postgres \
+  undergrid-7070-pineventory_postgres
+docker run --rm -v pineventory_postgres:/from:ro \
+  -v undergrid-7070-pineventory_postgres:/to alpine:3 cp -a /from/. /to/
+```
+
+**5.** Start it, and check that your data is there before you delete the old volume.
+```
+undergrid --node http://<NODE_IP>:7070 app deploy ~/pineventory-undergrid
+undergrid --node http://<NODE_IP>:7070 app status
+```
+
+To go back, run `app remove` and start the old folder with `docker compose up -d`. Changes made in between are only in the new volume.
+
+### Moving data
+Copy files into a volume, copy a volume to your machine, or move an app with all of its volumes to another node. The app stops while its data is copied and starts again afterwards.
+```
+undergrid --node http://<NODE_IP>:7070 app push <app> <volume> path/to/folder
+undergrid --node http://<NODE_IP>:7070 app pull <app> <volume> path/to/new-folder
+undergrid --node http://<NODE_IP>:7070 app move <app> <hostname>
+```
+
+`<volume>` is the name in `docker-compose.yml`. `push` puts the contents of the folder into the volume, and refuses if there are files already unless you add `--replace`, which deletes them. The volume needs free space for both the old and the new files.
+
+Files of a folder get the owner of the volume. Use a path that ends with `.tar` to keep the owners instead, for example to bring in a database from a volume on your machine. Stop the database first
+```
+docker run --rm -v <local volume>:/v alpine:3 tar -C /v -cf - . > db.tar
+undergrid --node http://<NODE_IP>:7070 app push <app> <volume> db.tar --replace
+```
+
+If a move fails, the app starts again where it was. The new node needs free space for the volumes, and for its older copy if it still has one. After a move the old volumes are kept for at least 10 minutes and deleted once the app is healthy on its new node.
 
 ## Submitting a job
 A job is a TOML file listing Docker tasks and what each one needs. Tasks with `depends_on` wait for their dependencies to finish; everything else runs in parallel across the cluster.
@@ -73,106 +163,54 @@ DISCORD_TOKEN = ""
 DB_URL = ""
 ```
 
-Send it to any node on the network, it doesn't have to be the leader. Requests are forwarded for you. `<NODE_IP>` is the node's Tailscale address (`tailscale ip -4`), or `127.0.0.1` without Tailscale.
+Send it to any node on the network, it doesn't have to be the leader. Requests are forwarded for you.
 ```
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> submit path/to/test-job.toml
+undergrid --node http://<NODE_IP>:7070 submit path/to/test-job.toml
 ```
 
 Then check on it
 ```
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> status <job_id>
+undergrid --node http://<NODE_IP>:7070 status <job_id>
 ```
 
-## Running an app
-An app is a `docker-compose.yml` that keeps running, like a website with its database. All of its containers run on one node. Add an `undergrid.toml` next to it
-```toml
-[app]
-id = "pineventory"
-cpu_cores = 1.0
-memory_bytes = 1073741824
-disk_bytes = 5368709120
-gpu = false
-files = ["deploy/backup.sh"]
+## When a machine fails
+A task whose node disappears is started again on another node, so tasks should be safe to run twice. An app waits until its node is back, because its data is there. There are no automatic copies of volumes yet, so keep your own backups, for example with `app pull`.
+
+The cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes none. Nodes remember each other after a restart. If a machine is gone for good, tell one of the others
+```
+undergrid --node http://<NODE_IP>:7070 node remove <hostname>
 ```
 
-`files` lists the files and folders that the containers mount. They are sent to the node together with `docker-compose.yml` and `.env`, encrypted with the cluster token. Keep data in named volumes, other folders of the machine cannot be mounted. Images have to be in a registry, nodes do not build them.
-```
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> app deploy path/to/folder
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> app status
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> app logs <app> [service]
-```
-
-Deploy again to update an app. This also pulls new images. `app stop`, `app start` and `app remove` do what they say, and the volumes stay on the node. An app also stays on its node when that node goes offline, since its data is there.
-
-A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
-
-If an app does not recover within 10 minutes, it moves to another node with enough room, together with its data. All of its services stop during the move. It does not go back to a node where it failed within the last day, and stays where it is if there is no other node.
-
-### Moving data
-Copy files into a volume, copy a volume to your machine, or move an app with all of its volumes to another node. The app stops while its data is copied and starts again afterwards.
-```
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> app push <app> <volume> path/to/folder
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> app pull <app> <volume> path/to/new-folder
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> app move <app> <hostname>
-```
-
-`<volume>` is the name in `docker-compose.yml`. `push` puts the contents of the folder into the volume, and refuses if there are files already unless you add `--replace`, which deletes them. The volume needs free space for both the old and the new files.
-
-Files of a folder get the owner of the volume. Use a path that ends with `.tar` to keep the owners instead, for example to bring in a database from a volume on your machine. Stop the database first
-```
-docker run --rm -v <local volume>:/v alpine:3 tar -C /v -cf - . > db.tar
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> app push <app> <volume> db.tar --replace
-```
-
-If a move fails, the app starts again where it was. The new node needs free space for the volumes, and for its older copy if it still has one. After a move the old volumes are kept for at least 10 minutes and deleted once the app is healthy on its new node.
+### Joining two clusters
+Two nodes that both have jobs or apps from before do not join, since one side would lose them. To join anyway, choose the node whose jobs and apps you can lose, stop its agent, delete `jobs-<PORT>.bin` and `raft-<PORT>.json` in its `~/.undergrid`, and start it again. The volumes of its apps are kept.
 
 ## Architecture
 Nodes talk to each other over gRPC, with the message and service definitions in `proto/undergrid.proto`.
 
 A node reads the online machines from `tailscale status` and registers with every agent it finds there. Without Tailscale it advertises itself as `_undergrid._tcp.local.` over mDNS and browses for the same. Raft then decides who leads: followers send heartbeats with their latest resource snapshot, and a leader that stops hearing from a peer for ten seconds drops it from the cluster.
 
-The leader owns every job and copies the job table to all nodes. A job is accepted once a majority has it, so it survives the loss of the leader. Every node also saves the table to `~/.undergrid`, so jobs are still there after all nodes restart. The status of the last 100 finished jobs is kept.
-
-A leader that cannot reach a majority steps down, so the cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes none. Nodes remember each other after a restart. If a machine is gone for good, tell one of the others
-```
-cargo run -p cli -- --node http://<NODE_IP>:<PORT> node remove <hostname>
-```
-
-A task whose node disappears is started again on another node, so tasks should be safe to run twice.
+The leader owns every job and copies the job table to all nodes. A job is accepted once a majority has it, so it survives the loss of the leader. Every node also saves the table to `~/.undergrid`, so jobs are still there after all nodes restart. The status of the last 100 finished jobs is kept. A leader that cannot reach a majority steps down.
 
 The leader walks the task graph each tick, hands the ready tasks to the DRF scheduler along with what each node has free after the tasks already placed there, and dispatches the resulting assignments. The scheduler orders tasks by their dominant resource share and places each one on the node it fits most tightly, so small tasks aren't starved by large ones and the cluster stays packed. Receiving nodes run the container through `docker run` and report stdout, stderr, and the exit code back to the leader, which advances the job until every task has finished or one has failed.
 
-## Repository
+## Development
+Start a few nodes on one machine, each on its own port
 ```
-.
-|-- crates
-|   |-- agent                // Node agent
-|   |   |-- src
-|   |   |   |-- client       // Server client
-|   |   |   |-- config       // Node configuration
-|   |   |   |-- node         // Node discovery and runtime
-|   |   |   |-- orchestrator // Inter-node job orchestrator
-|   |   |   |-- server       // Server
-|   |   |   `-- system       // System diagnostics and resources
-|   |   `-- tests
-|   |-- cli                  // Command line interface
-|   |   `-- src
-|   |-- mesh                 // Mesh transport layer for communications
-|   |   `-- src
-|   |       `-- conversions  // Conversions between transport layer and application types
-|   |-- raft                 // Raft Consensus algorithm
-|   |   |-- src
-|   |   `-- tests
-|   |-- runtime              // Job execution
-|   |   |-- src
-|   |   |   |-- executor
-|   |   |   |-- job
-|   |   |   `-- task
-|   |   `-- tests
-|   `-- scheduler            // Intra-node task scheduler
-|       |-- src
-|       |   `-- drf          // Dominant resource fairness scheduler
-|       `-- tests
-|-- docs
-`-- proto                    // Transport layer message definitions
+cargo run -p agent -- --port 7071 --bind 127.0.0.1
+cargo run -p agent -- --port 7072 --bind 127.0.0.1
+cargo run -p cli -- --node http://127.0.0.1:7071 app status
 ```
+
+The tests need Docker, and the build needs `protobuf-compiler`
+```
+cargo test --workspace
+```
+
+| Crate | What's there |
+|---|---|
+| `agent` | Node agent: discovery, orchestrator, apps and the gRPC server |
+| `cli` | Command line interface |
+| `mesh` | Mesh transport layer, token and conversions to the messages in `proto` |
+| `raft` | Raft consensus algorithm |
+| `runtime` | Job execution |
+| `scheduler` | Dominant resource fairness scheduler |

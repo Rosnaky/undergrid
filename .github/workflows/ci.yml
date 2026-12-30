@@ -114,3 +114,11 @@ jobs:
             target/release/agent
             target/release/cli
           if-no-files-found: error
+
+      - name: Test the install script
+        run: |
+          ./install.sh --bind 127.0.0.1
+          undergrid --node http://127.0.0.1:7070 app status
+          # An update keeps the options
+          ./install.sh
+          undergrid --node http://127.0.0.1:7070 app status
