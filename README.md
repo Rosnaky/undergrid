@@ -85,9 +85,14 @@ Nodes talk to each other over gRPC, with the message and service definitions in 
 
 A node reads the online machines from `tailscale status` and registers with every agent it finds there. Without Tailscale it advertises itself as `_undergrid._tcp.local.` over mDNS and browses for the same. Raft then decides who leads: followers send heartbeats with their latest resource snapshot, and a leader that stops hearing from a peer for ten seconds drops it from the cluster.
 
-The leader owns every job and copies the job table to all nodes. A job is accepted once a majority has it, so it survives the loss of the leader. The table is only kept in memory: if a majority of nodes stops at the same time, all jobs are gone. The status of the last 100 finished jobs is kept.
+The leader owns every job and copies the job table to all nodes. A job is accepted once a majority has it, so it survives the loss of the leader. Every node also saves the table to `~/.undergrid`, so jobs are still there after all nodes restart. The status of the last 100 finished jobs is kept.
 
-A leader that cannot reach a majority steps down, so the cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes none. A task whose node disappears is started again on another node, so tasks should be safe to run twice.
+A leader that cannot reach a majority steps down, so the cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes none. Nodes remember each other after a restart. If a machine is gone for good, tell one of the others
+```
+cargo run -p cli -- --node http://<NODE_IP>:<PORT> node remove <hostname>
+```
+
+A task whose node disappears is started again on another node, so tasks should be safe to run twice.
 
 The leader walks the task graph each tick, hands the ready tasks to the DRF scheduler along with what each node has free after the tasks already placed there, and dispatches the resulting assignments. The scheduler orders tasks by their dominant resource share and places each one on the node it fits most tightly, so small tasks aren't starved by large ones and the cluster stays packed. Receiving nodes run the container through `docker run` and report stdout, stderr, and the exit code back to the leader, which advances the job until every task has finished or one has failed.
 

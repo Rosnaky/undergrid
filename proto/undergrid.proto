@@ -193,6 +193,17 @@ message RemovePeerResponse {
     bool success = 1;
 }
 
+// Forget Node
+
+message ForgetNodeRequest {
+    string node = 1;
+}
+
+message ForgetNodeResponse {
+    bool success = 1;
+    string error = 2;
+}
+
 // Submit Job Request
 
 message SubmitJobRequest {
@@ -254,6 +265,7 @@ service NodeAgent {
     rpc ReplicateJobs (ReplicateJobsRequest) returns (ReplicateJobsResponse);
     rpc AddPeer (AddPeerRequest) returns (AddPeerResponse);
     rpc RemovePeer (RemovePeerRequest) returns (RemovePeerResponse);
+    rpc ForgetNode (ForgetNodeRequest) returns (ForgetNodeResponse);
     rpc SubmitJob (SubmitJobRequest) returns (SubmitJobResponse);
     rpc DispatchTask (DispatchTaskRequest) returns (DispatchTaskResponse);
     rpc ReportTaskResult (ReportTaskResultRequest) returns (ReportTaskResultResponse);

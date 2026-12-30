@@ -642,6 +642,14 @@ fn add_peer_deduplicates_by_node_id() {
 }
 
 #[test]
+fn add_peer_updates_a_changed_address() {
+    let mut n = node("A", vec![peer("B", "B", 1)]);
+    n.add_peer(peer("B", "B", 2));
+    assert_eq!(n.peers.len(), 1);
+    assert_eq!(n.peers[0].port, 2);
+}
+
+#[test]
 fn add_peer_rejects_self() {
     let mut n = node("A", vec![]);
     n.add_peer(peer("A", "A", 0));

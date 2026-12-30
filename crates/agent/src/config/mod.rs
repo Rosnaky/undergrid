@@ -15,13 +15,15 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
-    /// Returns ~/.undergrid/config.toml
-    fn path(port: u16) -> Result<PathBuf, ConfigError> {
+    /// Returns ~/.undergrid
+    pub fn dir() -> Result<PathBuf, ConfigError> {
         let home = dirs::home_dir()
             .ok_or_else(|| ConfigError::NoConfig("HOME directory not found".into()))?;
-        Ok(home
-            .join(".undergrid")
-            .join(format!("config-{}.toml", port)))
+        Ok(home.join(".undergrid"))
+    }
+
+    fn path(port: u16) -> Result<PathBuf, ConfigError> {
+        Ok(Self::dir()?.join(format!("config-{}.toml", port)))
     }
 
     /// Read config file if it exists on disk

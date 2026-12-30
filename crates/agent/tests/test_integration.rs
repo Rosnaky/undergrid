@@ -2487,3 +2487,142 @@ async fn requests_without_the_token_are_rejected() {
         .unwrap_err();
     assert!(error.to_string().contains("No leader available"));
 }
+
+fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("undergrid-test-{}", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test]
+async fn jobs_survive_a_restart_of_all_nodes() {
+    let ports = allocate_ports(2);
+    let dirs = [temp_dir(), temp_dir()];
+    let pool = ClientPool::new(test_token());
+
+    let a = start_node("A", ports[0]).await;
+    let b = start_node("B", ports[1]).await;
+    a.state.write().await.load(&dirs[0]).unwrap();
+    b.state.write().await.load(&dirs[1]).unwrap();
+    wire_peers(&[&a, &b]).await;
+    let states = [&a.state, &b.state];
+    run_raft_ticks(&states, &pool, Duration::from_secs(3)).await;
+    assert_eq!(count_leaders(&states).await, 1);
+
+    let addr = format!("http://127.0.0.1:{}", ports[0]);
+    let (submitted, _) = tokio::join!(
+        agent::client::submit_job(
+            &pool,
+            &addr,
+            "job-1".to_string(),
+            vec![make_proto_task("a", vec![]).try_into().unwrap()],
+        ),
+        run_raft_ticks(&states, &pool, Duration::from_secs(2)),
+    );
+    let submitted = submitted.unwrap();
+    assert!(submitted.accepted, "{}", submitted.error);
+    let term = get_term(&a.state).await;
+    shutdown_node(a);
+    shutdown_node(b);
+    sleep(Duration::from_millis(300)).await;
+
+    // A alone must not lead, its jobs could be older than those of B
+    let a = start_node("A", ports[0]).await;
+    a.state.write().await.load(&dirs[0]).unwrap();
+    assert!(get_term(&a.state).await >= term);
+    run_raft_ticks(&[&a.state], &pool, Duration::from_secs(3)).await;
+    assert_eq!(count_leaders(&[&a.state]).await, 0);
+
+    let b = start_node("B", ports[1]).await;
+    b.state.write().await.load(&dirs[1]).unwrap();
+    let states = [&a.state, &b.state];
+    run_raft_ticks(&states, &pool, Duration::from_secs(4)).await;
+    assert_eq!(count_leaders(&states).await, 1);
+    for state in states {
+        assert!(
+            state
+                .read()
+                .await
+                .orchestrator
+                .get_job_status("job-1")
+                .is_some()
+        );
+    }
+
+    shutdown_node(a);
+    shutdown_node(b);
+    for dir in dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn votes_are_remembered_after_a_restart() {
+    let dir = temp_dir();
+    let new_state = || {
+        NodeState::new(
+            "A".to_string(),
+            "test-host".to_string(),
+            "127.0.0.1".to_string(),
+            7070,
+            Orchestrator::new(DrfScheduler),
+        )
+    };
+    let vote = |s: &mut NodeState, candidate: &str| {
+        matches!(
+            s.raft
+                .handle_vote_request(candidate.to_string(), 7, Default::default()),
+            raft::RaftMessage::VoteResponse { granted: true, .. }
+        )
+    };
+
+    let mut before = new_state();
+    before.load(&dir).unwrap();
+    assert!(vote(&mut before, "B"));
+    before.save().unwrap();
+
+    let mut after = new_state();
+    after.load(&dir).unwrap();
+    assert_eq!(after.raft.term, 7);
+    assert!(!vote(&mut after, "C"));
+    assert!(vote(&mut after, "B"));
+
+    // Starting without the saved state could lose jobs
+    std::fs::write(dir.join("raft-7070.json"), "{\"term\":").unwrap();
+    assert!(new_state().load(&dir).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_dead_node_can_be_removed_by_the_user() {
+    use mesh::undergrid::ForgetNodeRequest;
+
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    let pool = ClientPool::new(test_token());
+    wire_peers(&[&a, &b]).await;
+
+    let mut client = pool
+        .get(&format!("http://127.0.0.1:{}", a.port))
+        .await
+        .unwrap();
+    let mut forget = async |node: &str| {
+        client
+            .forget_node(ForgetNodeRequest {
+                node: node.to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    };
+
+    assert!(forget("nope").await.error.contains("Unknown node"));
+    assert!(forget("B").await.error.contains("still running"));
+    assert_eq!(get_peers(&a.state).await.len(), 1);
+
+    shutdown_node(b);
+    sleep(Duration::from_millis(300)).await;
+    assert!(forget("B").await.success);
+    run_raft_ticks(&[&a.state], &pool, Duration::from_secs(2)).await;
+    assert!(matches!(get_role(&a.state).await, raft::Role::Leader));
+
+    shutdown_node(a);
+}

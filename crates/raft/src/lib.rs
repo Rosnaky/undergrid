@@ -118,8 +118,17 @@ impl RaftNode {
     }
 
     pub fn add_peer(&mut self, peer: Peer) {
-        if !self.is_peer_by_node_id(&peer.node_id) && peer.node_id != self.node_id {
-            self.peers.push(peer);
+        if peer.node_id == self.node_id {
+            return;
+        }
+        match self.peers.iter_mut().find(|p| p.node_id == peer.node_id) {
+            // The address may have changed since the last contact
+            Some(known) => {
+                known.hostname = peer.hostname;
+                known.ip_address = peer.ip_address;
+                known.port = peer.port;
+            }
+            None => self.peers.push(peer),
         }
     }
 

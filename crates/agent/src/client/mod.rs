@@ -6,10 +6,10 @@ use std::{future::Future, sync::Arc, time::Duration};
 use mesh::undergrid::{
     AddPeerRequest, AddPeerResponse, AppendEntriesRequest, AppendEntriesResponse,
     DispatchTaskRequest, DispatchTaskResponse, GetJobStatusRequest, GetJobStatusResponse,
-    HeartbeatRequest, HeartbeatResponse, NodeInfo, RegisterRequest, RegisterResponse,
-    RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest, ReplicateJobsResponse,
-    ReportTaskResultRequest, ReportTaskResultResponse, ResourceSnapshot, SubmitJobRequest,
-    SubmitJobResponse, VoteRequest, VoteResponse,
+    HeartbeatRequest, HeartbeatResponse, NodeInfo, PingRequest, PingResponse, RegisterRequest,
+    RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest,
+    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, ResourceSnapshot,
+    SubmitJobRequest, SubmitJobResponse, VoteRequest, VoteResponse,
 };
 use runtime::{
     job::JobId,
@@ -165,6 +165,17 @@ pub async fn remove_peer(
     let request = RemovePeerRequest { peer_node_id };
 
     raft_rpc(client.remove_peer(request)).await
+}
+
+pub async fn ping(pool: &ClientPool, addr: &str) -> Result<PingResponse, ClientError> {
+    let mut client = pool.get(addr).await?;
+
+    let response = client
+        .ping(PingRequest::default())
+        .await
+        .map_err(|e| ClientError::QueryError(e.to_string()))?;
+
+    Ok(response.into_inner())
 }
 
 pub async fn submit_job(

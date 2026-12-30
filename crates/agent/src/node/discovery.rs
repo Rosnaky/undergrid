@@ -39,6 +39,20 @@ async fn join(client_pool: &ClientPool, addr: &str, state: &Arc<RwLock<NodeState
     }
 }
 
+/// Join the nodes that were in the cluster before a restart
+pub async fn rejoin(state: &Arc<RwLock<NodeState>>, client_pool: &ClientPool) {
+    let addrs: Vec<String> = {
+        let s = state.read().await;
+        s.raft.peers.iter().map(raft::Peer::addr).collect()
+    };
+    let mut joins = tokio::task::JoinSet::new();
+    for addr in addrs {
+        let (state, pool) = (state.clone(), client_pool.clone());
+        joins.spawn(async move { join(&pool, &addr, &state).await });
+    }
+    joins.join_all().await;
+}
+
 /// Join agents on online Tailscale machines using the same port
 pub async fn discover_tailnet(state: &Arc<RwLock<NodeState>>, client_pool: &ClientPool) {
     let tailnet = match tailscale::status().await {
