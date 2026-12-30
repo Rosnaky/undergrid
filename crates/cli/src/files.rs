@@ -29,6 +29,9 @@ fn add(tar: &mut Builder<GzEncoder<Vec<u8>>>, dir: &Path, path: &Path) -> Result
     let source = dir.join(path);
     let error = |e| format!("Failed to read '{}': {}", source.display(), e);
     let metadata = fs::metadata(&source).map_err(error)?;
+    if is_socket(&metadata.file_type()) {
+        return Ok(());
+    }
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(&metadata, HeaderMode::Complete);
     if metadata.is_dir() {
@@ -78,9 +81,8 @@ fn add_all(tar: &mut Builder<impl Write>, source: &Path, name: &Path) -> std::io
     let error =
         |e: std::io::Error| std::io::Error::new(e.kind(), format!("'{}': {}", source.display(), e));
     let kind = fs::symlink_metadata(source).map_err(error)?.file_type();
-    #[cfg(unix)]
-    if std::os::unix::fs::FileTypeExt::is_socket(&kind) {
-        return Ok(()); // Only exists while its program runs
+    if is_socket(&kind) {
+        return Ok(());
     }
     // The top folder itself can be a link
     if !kind.is_dir() && name != Path::new(".") {
@@ -92,6 +94,15 @@ fn add_all(tar: &mut Builder<impl Write>, source: &Path, name: &Path) -> std::io
         add_all(tar, &source.join(&file), &name.join(&file))?;
     }
     Ok(())
+}
+
+/// Those only exist while their program runs
+fn is_socket(_kind: &fs::FileType) -> bool {
+    #[cfg(unix)]
+    let is_socket = std::os::unix::fs::FileTypeExt::is_socket(_kind);
+    #[cfg(not(unix))]
+    let is_socket = false;
+    is_socket
 }
 
 /// Can contain secrets, so other users cannot read it. The file must not exist yet
@@ -123,7 +134,11 @@ fn unpack_all(file: File, dir: &Path) -> Result<(), Error> {
     let mut folders = vec![];
     for entry in archive.entries()? {
         let mut entry = entry?;
-        if entry.header().entry_type().is_dir() {
+        let path = entry.path()?.display().to_string();
+        if cfg!(windows) && path.contains(':') {
+            // It would become a hidden part of another file
+            problems.push(format!("'{}': Windows does not allow ':' in names", path));
+        } else if entry.header().entry_type().is_dir() {
             folders.push(entry);
         } else if let Err(e) = entry.unpack_in(dir) {
             problems.push(describe(&e));
@@ -171,6 +186,8 @@ mod tests {
             symlink(dir.join(".env"), dir.join("config/link")).unwrap();
         }
 
+        #[cfg(unix)]
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("config/socket")).unwrap();
         let paths = ["./config", ".env"].map(String::from);
         let bundle = bundle(&dir, &paths).unwrap();
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bundle[..]));
@@ -190,11 +207,10 @@ mod tests {
                 .any(|n| n.trim_end_matches('/') == "config/empty")
         );
         assert!(names.contains(&".env".to_string()));
+        assert!(!names.iter().any(|n| n.contains("socket")));
         assert!(super::bundle(&dir, &["../app".to_string()]).is_err());
         assert!(super::bundle(&dir, &["missing".to_string()]).is_err());
 
-        #[cfg(unix)]
-        let _socket = std::os::unix::net::UnixListener::bind(dir.join("socket")).unwrap();
         let path = dir.to_str().unwrap();
         let (mut reader, task) = read_as_tar(path, false).await.unwrap();
         let mut data = Vec::new();
@@ -207,7 +223,7 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(copy.join("config/run.sh")).unwrap(), b"#!/bin/sh");
         assert!(copy.join("config/empty").is_dir());
-        assert!(!copy.join("socket").exists());
+        assert!(!copy.join("config/socket").exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

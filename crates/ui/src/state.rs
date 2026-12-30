@@ -55,6 +55,8 @@ pub struct State {
     tasks: Vec<Task>,
     last_task: u64,
     can_close: bool,
+    /// Counts the folders that were read, to ignore those that were cancelled
+    pub last_read: u64,
     /// The app that is open
     pub app: Option<AppPage>,
     pub deploy_dir: String,
@@ -84,6 +86,7 @@ impl State {
             tasks: vec![],
             last_task: 0,
             can_close: false,
+            last_read: 0,
             app: None,
             deploy_dir: String::new(),
             job_file: String::new(),
@@ -91,11 +94,15 @@ impl State {
         })
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// Also called while the window is hidden
+    pub fn update(&mut self, ctx: &egui::Context) {
         for update in self.net.updates() {
             update(self);
         }
-        self.ask_before_closing(ui.ctx());
+        self.ask_before_closing(ctx);
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
         self.show_page(ui);
         self.show_question(ui.ctx());
     }
@@ -109,6 +116,8 @@ impl State {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         let ctx = ctx.clone();
         self.ask(
             "Close anyway?".to_string(),
@@ -247,6 +256,7 @@ impl State {
     pub fn connect(&mut self, target: Target) {
         if let Some(file) = address_file() {
             // Only saves typing it again
+            let _ = file.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(file, &target.address);
         }
         self.address = target.address.clone();
@@ -411,7 +421,11 @@ mod tests {
             },
             ..Default::default()
         });
-        Harness::new_ui_state(|ui, state: &mut State| state.show(ui), state)
+        let show = |ui: &mut egui::Ui, state: &mut State| {
+            state.update(ui.ctx());
+            state.show(ui);
+        };
+        Harness::new_ui_state(show, state)
     }
 
     #[test]
@@ -442,6 +456,30 @@ mod tests {
             assert!(window.state().question.is_none());
             assert_eq!(window.state().tasks.len(), 1);
         }
+    }
+
+    #[test]
+    fn cancelled_folder_is_not_deployed() {
+        let dir = std::env::temp_dir().join(format!("undergrid-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("docker-compose.yml"), "").unwrap();
+        let app = "[app]\nid = 'x'\ncpu_cores = 1.0\nmemory_bytes = 1\ndisk_bytes = 1";
+        std::fs::write(dir.join("undergrid.toml"), app).unwrap();
+        let mut window = window("");
+        let state = window.state_mut();
+        pages::apps::deploy(state, dir.clone());
+        state.question = None;
+        pages::apps::deploy(state, dir.join("missing"));
+        let read = |state: &mut State| {
+            let update = state.net.wait_for_update();
+            update(state);
+        };
+        read(state);
+        read(state);
+        assert!(state.tasks.is_empty());
+        let question = state.question.as_ref().unwrap();
+        assert_eq!(question.title, "This folder cannot be deployed");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

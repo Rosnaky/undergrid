@@ -61,6 +61,11 @@ impl Net {
     pub fn updates(&self) -> Vec<Update> {
         self.rx.try_iter().collect()
     }
+
+    #[cfg(test)]
+    pub fn wait_for_update(&self) -> Update {
+        self.rx.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
 }
 
 #[derive(Clone)]

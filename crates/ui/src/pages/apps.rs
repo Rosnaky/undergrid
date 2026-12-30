@@ -165,6 +165,9 @@ fn summary(status: &AppStatus, app: &App) -> (egui::Color32, String) {
     if report.services.is_empty() || report.services.iter().any(|s| s.health == "starting") {
         return (WAITING, format!("starting on {}", status.hostname));
     }
+    if report.services.iter().all(|s| s.state == "exited") {
+        return (WAITING, format!("has ended on {}", status.hostname));
+    }
     (GOOD, format!("running on {}", status.hostname))
 }
 
@@ -283,7 +286,7 @@ fn ask_remove(state: &mut State, app: String) {
 }
 
 /// Reading a big folder takes a while. Nothing happens if this is cancelled
-fn deploy(state: &mut State, dir: PathBuf) {
+pub fn deploy(state: &mut State, dir: PathBuf) {
     const READING: &str = "Reading the folder...";
     let Some(target) = state.target.clone() else {
         return;
@@ -293,12 +296,15 @@ fn deploy(state: &mut State, dir: PathBuf) {
         text: dir.display().to_string(),
         answers: vec![],
     });
+    state.last_read += 1;
+    let read = state.last_read;
     state.net.spawn(async move {
         let load = move || apps::load(&dir, &target.token);
         let app = tokio::task::spawn_blocking(load).await;
         let app = app.unwrap_or_else(|e| Err(e.into()));
         move |state: &mut State| {
-            if state.question.as_ref().is_some_and(|q| q.title == READING) {
+            let is_open = state.question.as_ref().is_some_and(|q| q.title == READING);
+            if is_open && state.last_read == read {
                 state.question = None;
                 ask_deploy(state, app);
             }
@@ -352,5 +358,40 @@ fn ask_deploy(state: &mut State, app: Result<App, Error>) {
         });
     } else {
         action(None)(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh::undergrid::{AppReport, ServiceReport};
+
+    #[test]
+    fn only_running_apps_are_green() {
+        let color = |services: &[(&str, i32)]| {
+            let services = services.iter().map(|(state, exit_code)| ServiceReport {
+                state: state.to_string(),
+                exit_code: *exit_code,
+                ..Default::default()
+            });
+            let status = AppStatus {
+                online: true,
+                report: Some(AppReport {
+                    services: services.collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let app = App {
+                node_id: "a".to_string(),
+                running: true,
+                ..Default::default()
+            };
+            summary(&status, &app).0
+        };
+        assert_eq!(color(&[("running", 0), ("exited", 0)]), GOOD);
+        assert_eq!(color(&[("running", 0), ("exited", 1)]), BAD);
+        assert_eq!(color(&[("exited", 0)]), WAITING);
+        assert_eq!(color(&[]), WAITING);
     }
 }
