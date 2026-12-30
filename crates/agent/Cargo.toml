@@ -20,7 +20,8 @@ runtime = { version = "0.1.0", path = "../runtime" }
 scheduler = { version = "0.1.0", path = "../scheduler" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
-tokio = { version = "1.50.0", features = ["rt-multi-thread", "macros", "time", "signal", "fs", "process"] }
+tokio = { version = "1.50.0", features = ["rt-multi-thread", "macros", "time", "signal", "fs", "process", "io-util", "sync"] }
+tokio-stream = "0.1.18"
 toml = "1.1.0"
 tonic = "0.14.5"
 tracing = "0.1.44"

@@ -41,9 +41,7 @@ impl ClientPool {
         }
 
         // Lazy so that raft timeouts do not cancel the connection
-        let channel = Endpoint::from_shared(addr.to_string())
-            .map_err(|e| ClientError::ConnectionError(e.to_string()))?
-            .connect_timeout(Duration::from_secs(1))
+        let channel = endpoint(addr)?
             .timeout(Duration::from_secs(10))
             .connect_lazy();
         let client = NodeAgentClient::with_interceptor(channel, AddToken(self.token.clone()));
@@ -53,4 +51,21 @@ impl ClientPool {
 
         Ok(client)
     }
+
+    /// New connection without a time limit, for copying data
+    pub fn open(&self, addr: &str) -> Result<Client, ClientError> {
+        let channel = endpoint(addr)?
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .connect_lazy();
+        Ok(NodeAgentClient::with_interceptor(
+            channel,
+            AddToken(self.token.clone()),
+        ))
+    }
+}
+
+fn endpoint(addr: &str) -> Result<Endpoint, ClientError> {
+    Ok(Endpoint::from_shared(addr.to_string())
+        .map_err(|e| ClientError::ConnectionError(e.to_string()))?
+        .connect_timeout(Duration::from_secs(1)))
 }
