@@ -17,3 +17,8 @@ tonic = "0.14.5"
 
 [dev-dependencies]
 egui_kittest = "0.38.1"
+
+# The agent only builds on Linux
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+agent = { version = "0.1.0", path = "../agent" }
+scheduler = { version = "0.1.0", path = "../scheduler" }

@@ -12,8 +12,8 @@ use mesh::{
     secrets, transfer,
     undergrid::{
         App, AppAction, AppStatus, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource,
-        DeployAppRequest, ForgetAppRequest, GetAppsRequest, GetAppsResponse, MoveAppRequest,
-        PullVolumeRequest, RemoveAppRequest, RestoreAppRequest, VolumeTarget,
+        DeployAppRequest, ForgetAppRequest, GetAppFilesRequest, GetAppsRequest, GetAppsResponse,
+        MoveAppRequest, PullVolumeRequest, RemoveAppRequest, RestoreAppRequest, VolumeTarget,
         node_agent_client::NodeAgentClient, volume_data::Part,
     },
 };
@@ -22,7 +22,11 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, transport::Endpoint};
 
-use crate::{Client, Error, files, message};
+use crate::{
+    Client, Error,
+    files::{self, BundledFile},
+    message,
+};
 
 const COMPOSE_FILES: [&str; 4] = [
     "compose.yaml",
@@ -92,6 +96,44 @@ pub async fn deploy(
     };
     let response = client.deploy_app(request).await.map_err(message)?;
     finish(response.into_inner(), format!("App '{}' deployed", id))
+}
+
+/// Files that an app was deployed with, and which deployment this is
+pub async fn get_files(
+    client: &mut Client,
+    token: &Token,
+    app: &str,
+) -> Result<(Vec<BundledFile>, String), Error> {
+    let request = GetAppFilesRequest {
+        app_id: app.to_string(),
+    };
+    let response = client.get_app_files(request).await.map_err(message)?;
+    let sealed = response.into_inner().bundle;
+    let files = files::read_bundle(&secrets::open(token, app, &sealed)?)?;
+    Ok((files, secrets::deployment(&sealed)))
+}
+
+/// Deploy changed files, unless another version than `replaces` runs by now
+pub async fn replace_files(
+    client: &mut Client,
+    token: &Token,
+    app: &str,
+    files: &[BundledFile],
+    replaces: String,
+) -> Result<String, Error> {
+    let known = get_apps(client).await?;
+    let old = live(&known, app).and_then(|s| s.app.clone());
+    let old = old.ok_or_else(|| format!("Unknown app {}", app))?;
+    let request = DeployAppRequest {
+        app: Some(App {
+            bundle: secrets::seal(token, app, &files::write_bundle(files)?)?,
+            failed_nodes: Default::default(),
+            ..old
+        }),
+        replaces,
+    };
+    let response = client.deploy_app(request).await.map_err(message)?;
+    finish(response.into_inner(), format!("App '{}' deployed", app))
 }
 
 /// Start a stopped app, or a removed one from its last copy

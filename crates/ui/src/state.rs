@@ -112,8 +112,17 @@ impl State {
         let running = self.tasks.iter().filter(|t| t.result.is_none());
         let running: Vec<_> = running.map(|t| t.title.clone()).collect();
         let is_closing = ctx.input(|i| i.viewport().close_requested());
-        if !is_closing || self.can_close || running.is_empty() {
+        let is_changed = self.app.as_ref().is_some_and(|a| a.is_changed());
+        if !is_closing || self.can_close || (running.is_empty() && !is_changed) {
             return;
+        }
+        let mut text = String::new();
+        if is_changed {
+            text += "Your changes are not saved yet. ";
+        }
+        if !running.is_empty() {
+            let running = running.join(", ");
+            text += &format!("This is still running and may stop halfway: {}", running);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -121,10 +130,7 @@ impl State {
         let ctx = ctx.clone();
         self.ask(
             "Close anyway?".to_string(),
-            format!(
-                "This is still running and may stop halfway: {}",
-                running.join(", ")
-            ),
+            text,
             "Close",
             Box::new(move |state| {
                 state.can_close = true;
@@ -177,13 +183,12 @@ impl State {
                 (Page::Jobs, "Jobs"),
             ] {
                 if ui.selectable_label(self.page == page, name).clicked() {
-                    self.page = page;
-                    self.app = None;
+                    self.leave_app(Box::new(move |state| state.page = page));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Disconnect").clicked() {
-                    self.disconnect();
+                    self.leave_app(Box::new(|state| state.disconnect()));
                 }
                 ui.weak(&self.address);
             });
@@ -222,7 +227,9 @@ impl State {
         let modal = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading(&question.title);
-            ui.label(&question.text);
+            egui::ScrollArea::vertical()
+                .max_height(350.0)
+                .show(ui, |ui| ui.label(&question.text));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
@@ -251,6 +258,24 @@ impl State {
             text,
             answers: vec![(answer.to_string(), action)],
         });
+    }
+
+    /// Close the open app and go on, but ask first if changes would be lost
+    pub fn leave_app(&mut self, next: Action) {
+        if self.app.as_ref().is_some_and(|a| a.is_changed()) {
+            self.ask(
+                "Discard your changes?".to_string(),
+                "They are not saved yet.".to_string(),
+                "Discard",
+                Box::new(|state| {
+                    state.app = None;
+                    next(state);
+                }),
+            );
+        } else {
+            self.app = None;
+            next(self);
+        }
     }
 
     pub fn connect(&mut self, target: Target) {
@@ -426,6 +451,46 @@ mod tests {
             state.show(ui);
         };
         Harness::new_ui_state(show, state)
+    }
+
+    #[test]
+    fn secrets_are_hidden_and_changes_are_not_lost() {
+        let mut window = window("http://127.0.0.1:1");
+        let mut page = AppPage::new("pineventory".to_string());
+        page.open_env("# comment\nTOKEN=hunter2\n");
+        window.state_mut().app = Some(page);
+        window.run_steps(3);
+        assert!(window.query_by_label("TOKEN").is_some());
+        assert!(window.query_by_value("hunter2").is_none());
+        window.get_by_label("Show").click();
+        window.run_steps(3);
+        assert!(window.query_all_by_value("hunter2").next().is_some());
+
+        window.get_by_label("Back").click();
+        window.run_steps(3);
+        assert!(window.state().app.is_none());
+
+        let mut page = AppPage::new("pineventory".to_string());
+        page.open_env("TOKEN=hunter2");
+        page.settings.edit("TOKEN=new");
+        window.state_mut().app = Some(page);
+        window.run_steps(3);
+        let viewport = egui::ViewportId::ROOT;
+        let viewport = window.input_mut().viewports.entry(viewport).or_default();
+        viewport.events.push(egui::ViewportEvent::Close);
+        window.step();
+        assert_eq!(
+            window.state().question.as_ref().unwrap().title,
+            "Close anyway?"
+        );
+        window.state_mut().question = None;
+        window.run_steps(2);
+        window.get_by_label("Back").click();
+        window.run_steps(3);
+        assert!(window.state().app.is_some());
+        window.get_by_label("Discard").click();
+        window.run_steps(3);
+        assert!(window.state().app.is_none());
     }
 
     #[test]

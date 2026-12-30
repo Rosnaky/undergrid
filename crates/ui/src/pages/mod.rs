@@ -1,8 +1,12 @@
 pub mod app;
 pub mod apps;
+pub mod commands;
 pub mod connect;
+pub mod database;
+pub mod files;
 pub mod jobs;
 pub mod machines;
+pub mod settings;
 
 use eframe::egui;
 

@@ -1,6 +1,6 @@
 //! What the command line tool and the UI have in common
 pub mod apps;
-mod files;
+pub mod files;
 pub mod jobs;
 pub mod nodes;
 

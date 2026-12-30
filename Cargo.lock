@@ -4098,11 +4098,13 @@ dependencies = [
 name = "ui"
 version = "0.1.0"
 dependencies = [
+ "agent",
  "cli",
  "eframe",
  "egui_kittest",
  "mesh",
  "rfd",
+ "scheduler",
  "tokio",
  "tonic",
 ]
