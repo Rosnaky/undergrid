@@ -57,6 +57,19 @@ pub async fn run_in_service(
 }
 
 /// Call a function of helper.py
+pub async fn run_helper(
+    client: &mut Client,
+    app: &str,
+    volume: &str,
+    args: &[&str],
+    input: Vec<u8>,
+) -> Result<RunInAppResponse, Error> {
+    let command = ["python3", "-c", HELPER].iter().chain(args);
+    let command = command.map(|c| c.to_string()).collect();
+    let place = Place::Volume(volume.to_string());
+    run(client, app, place, command, input).await
+}
+
 pub async fn help(
     client: &mut Client,
     app: &str,
@@ -64,14 +77,12 @@ pub async fn help(
     args: &[&str],
     input: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    let command = ["python3", "-c", HELPER].iter().chain(args);
-    let command = command.map(|c| c.to_string()).collect();
-    let place = Place::Volume(volume.to_string());
-    output(run(client, app, place, command, input).await?)
+    output(run_helper(client, app, volume, args, input).await?)
 }
 
 pub fn output(response: RunInAppResponse) -> Result<Vec<u8>, Error> {
-    if response.truncated {
+    // Something that failed says why
+    if response.truncated && response.exit_code <= 0 {
         return Err("This is more than 3 MB, which is too much to show".into());
     }
     if response.exit_code != 0 {

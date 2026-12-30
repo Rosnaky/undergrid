@@ -6,7 +6,7 @@ use eframe::egui;
 use crate::{
     pages::{
         app::{load, retry},
-        path_input, pick_folder,
+        from_editor, path_input, pick_folder, to_editor,
     },
     state::State,
 };
@@ -30,7 +30,7 @@ pub struct SettingsTab {
 
 impl SettingsTab {
     fn new(files: Vec<BundledFile>, deployment: String) -> Self {
-        let text = |f: &BundledFile| String::from_utf8(f.data.clone()).ok();
+        let text = |f: &BundledFile| std::str::from_utf8(&f.data).ok().map(to_editor);
         let env = files.iter().position(|f| f.path == ENV);
         let first = files.iter().position(|f| !f.is_dir());
         Self {
@@ -59,7 +59,10 @@ impl SettingsTab {
             .map(|(file, text)| {
                 let mut file = file.clone();
                 if let Some(text) = text {
-                    file.data = text.clone().into_bytes();
+                    let old = String::from_utf8_lossy(&file.data);
+                    if *text != to_editor(&old) {
+                        file.data = from_editor(text, &old).into_bytes();
+                    }
                 }
                 file
             })
@@ -67,10 +70,10 @@ impl SettingsTab {
     }
 
     fn changed_paths(&self) -> Vec<String> {
-        let files = self.files.iter().flatten().zip(&self.texts);
+        let files = self.files.iter().flatten().zip(self.edited());
         files
-            .filter(|(f, text)| text.as_ref().is_some_and(|t| t.as_bytes() != f.data))
-            .map(|(f, _)| f.path.clone())
+            .filter(|(old, new)| old.data != new.data)
+            .map(|(old, _)| old.path.clone())
             .collect()
     }
 
@@ -138,6 +141,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
         .filter(|(_, f)| !f.is_dir())
         .map(|(i, f)| (i, f.path.clone()))
         .collect();
+    let is_loading = page.is_loading;
     let tab = &mut page.settings;
     let changed = tab.changed_paths();
     ui.horizontal_wrapped(|ui| {
@@ -155,37 +159,42 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
     }
     ui.add_space(4.0);
     let as_text = tab.as_text;
-    match tab.texts.get_mut(tab.selected).and_then(Option::as_mut) {
-        None => drop(ui.weak("This file is not text")),
-        Some(text) if is_env && !as_text => {
-            show_env(ui, text, &mut tab.shown, &mut tab.new_name);
+    // The answer replaces everything that is typed here
+    ui.add_enabled_ui(!is_loading, |ui| {
+        match tab.texts.get_mut(tab.selected).and_then(Option::as_mut) {
+            None => drop(ui.weak("This file is not text")),
+            Some(text) if is_env && !as_text => {
+                show_env(ui, text, &mut tab.shown, &mut tab.new_name);
+            }
+            Some(text) => {
+                ui.add(
+                    egui::TextEdit::multiline(text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                );
+            }
         }
-        Some(text) => {
-            ui.add(
-                egui::TextEdit::multiline(text)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY),
-            );
-        }
-    }
+    });
     ui.separator();
 
-    ui.horizontal(|ui| {
-        let can_save = !changed.is_empty();
-        if ui
-            .add_enabled(can_save, egui::Button::new("Save and restart app..."))
-            .clicked()
-        {
-            ask_to_save(state, &changed);
-        }
-        let label = if can_save {
-            "Discard changes"
-        } else {
-            "Reload"
-        };
-        if ui.button(label).clicked() {
-            reload(state);
-        }
+    ui.add_enabled_ui(!is_loading, |ui| {
+        ui.horizontal(|ui| {
+            let can_save = !changed.is_empty();
+            if ui
+                .add_enabled(can_save, egui::Button::new("Save and restart app..."))
+                .clicked()
+            {
+                ask_to_save(state, &changed);
+            }
+            let label = if can_save {
+                "Discard changes"
+            } else {
+                "Reload"
+            };
+            if ui.button(label).clicked() {
+                reload(state);
+            }
+        });
     });
     ui.add_space(8.0);
     ui.label(
@@ -357,5 +366,21 @@ mod tests {
             "# A=1\nA=2\n\nexport B=\"x=y\"\nnot a value\nC="
         );
         assert_eq!(set_line("A=1\n", 0, "A="), "A=\n");
+    }
+
+    #[test]
+    fn windows_line_ends_are_kept() {
+        for (old, new) in [
+            ("A=1\r\nB=2\r\n", "A=1\r\nB=3\r\n"),
+            ("A=1\nB=2\r\n", "A=1\nB=3\n"),
+        ] {
+            let mut tab = SettingsTab::with_env(old);
+            assert_eq!(tab.texts[0].as_deref(), Some("A=1\nB=2\n"));
+            assert!(!tab.is_changed());
+            assert_eq!(tab.edited()[0].data, old.as_bytes());
+            tab.edit("A=1\nB=3\n");
+            assert!(tab.is_changed());
+            assert_eq!(tab.edited()[0].data, new.as_bytes());
+        }
     }
 }

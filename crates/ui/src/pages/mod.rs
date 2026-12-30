@@ -46,3 +46,18 @@ pub fn pick_folder() -> Option<std::path::PathBuf> {
 pub fn gigabytes(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
+
+/// Text for an editor, which would hide the \r of Windows line ends
+pub fn to_editor(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// Edited text with the line ends that the file had. If they were mixed, all become \n
+pub fn from_editor(text: &str, old: &str) -> String {
+    let count = old.matches("\r\n").count();
+    if count > 0 && count == old.matches('\n').count() {
+        text.replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    }
+}

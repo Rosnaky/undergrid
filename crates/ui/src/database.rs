@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cli::{Client, Error};
+use mesh::undergrid::RunInAppResponse;
 
-use crate::remote::{ROW, Row, help, output, rows, run_in_service};
+use crate::remote::{ROW, Row, help, output, rows, run_helper, run_in_service};
 
-pub const PAGE: usize = 200;
+/// More would not fit into an answer if a table has many long texts
+pub const PAGE: usize = 50;
 /// Ends a value that is not shown completely
 const CUT: char = '\u{1c}';
 const MAX_SHOWN: usize = 2000;
 
 /// Only the server in this container, some images also have a client for another one
 const PSQL: &str = r#"unset PGHOST PGHOSTADDR PGUSER PGDATABASE PGSERVICE
+export PGCLIENTENCODING=UTF8
 user="${POSTGRES_USER:-postgres}"
 exec psql -X -v ON_ERROR_STOP=1 -v VERBOSITY=terse -1 -U "$user" -d "${POSTGRES_DB:-$user}" "$@""#;
 const IS_POSTGRES: &str = "unset PGHOST PGHOSTADDR; pg_isready -q";
@@ -137,14 +140,14 @@ impl Database {
         writable: bool,
         args: &[&str],
         sql: String,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<RunInAppResponse, Error> {
         let read_only = if writable { "off" } else { "on" };
         let script = format!(
             "export PGOPTIONS='-c default_transaction_read_only={} -c statement_timeout=45s \
              -c standard_conforming_strings=on'\n{}",
             read_only, PSQL
         );
-        output(run_in_service(client, app, service, &script, args, sql.into_bytes()).await?)
+        run_in_service(client, app, service, &script, args, sql.into_bytes()).await
     }
 
     async fn query(&self, client: &mut Client, app: &str, sql: String) -> Result<Vec<Row>, Error> {
@@ -161,7 +164,7 @@ impl Database {
                     "-f",
                     "-",
                 ];
-                Self::psql(client, app, service, false, &args, sql).await?
+                output(Self::psql(client, app, service, false, &args, sql).await?)?
             }
             Self::Sqlite { volume, path } => {
                 help(client, app, volume, &["query", path], sql.into_bytes()).await?
@@ -304,18 +307,18 @@ impl Database {
         for (i, column) in rows.columns.iter().enumerate() {
             if column.is_key {
                 parts.push(format!("{} = {}", name(&column.name), value(&old[i])));
-            } else if columns.contains(&i) && !is_cut(&old[i]) {
+            } else if columns.contains(&i) {
+                let now = if is_cut(&old[i]) {
+                    self.shown(&column.name)
+                } else {
+                    self.text(&column.name)
+                };
                 let is = if self.is_postgres() {
                     "IS NOT DISTINCT FROM"
                 } else {
                     "IS"
                 };
-                parts.push(format!(
-                    "{} {} {}",
-                    self.text(&column.name),
-                    is,
-                    value(&old[i])
-                ));
+                parts.push(format!("{} {} {}", now, is, value(&old[i])));
             }
         }
         parts.join(" AND ")
@@ -375,7 +378,7 @@ impl Database {
             Self::Postgres { service } => {
                 let sql = checked_block(&statements);
                 let args = ["-q", "-f", "-"];
-                Self::psql(client, app, service, true, &args, sql).await?;
+                output(Self::psql(client, app, service, true, &args, sql).await?)?;
             }
             Self::Sqlite { volume, path } => {
                 let sql = statements.join(&ROW.to_string());
@@ -393,7 +396,7 @@ impl Database {
         sql: String,
         writable: bool,
     ) -> Result<String, Error> {
-        let output = match self {
+        let mut response = match self {
             Self::Postgres { service } => {
                 let args = ["-P", "null=NULL", "-f", "-"];
                 Self::psql(client, app, service, writable, &args, sql).await?
@@ -401,16 +404,25 @@ impl Database {
             Self::Sqlite { volume, path } => {
                 let writable = if writable { "yes" } else { "no" };
                 let args = ["run_sql", path, writable];
-                help(client, app, volume, &args, sql.into_bytes()).await?
+                run_helper(client, app, volume, &args, sql.into_bytes()).await?
             }
         };
-        Ok(String::from_utf8_lossy(&output).to_string())
+        // Its changes are saved, so this is not an error
+        let has_more = response.truncated && response.exit_code == 0;
+        response.truncated &= !has_more;
+        let mut text = String::from_utf8_lossy(&output(response)?).to_string();
+        if has_more {
+            text += "\n(there was more output)";
+        }
+        Ok(text)
     }
 }
 
 /// Postgres only knows the number of changed rows inside of a block
 fn checked_block(statements: &[String]) -> String {
-    let mut body = String::from("DECLARE undergrid_rows bigint; BEGIN\n");
+    // A column can have the name of a variable, like "found"
+    let mut body =
+        String::from("\n#variable_conflict use_column\nDECLARE undergrid_rows bigint; BEGIN\n");
     for statement in statements {
         body += &format!(
             "{};\nGET DIAGNOSTICS undergrid_rows = ROW_COUNT;\n\

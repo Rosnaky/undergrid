@@ -6,7 +6,7 @@ use eframe::egui;
 use crate::{
     pages::{
         app::{load, volumes},
-        gigabytes, path_input, pick_folder,
+        from_editor, gigabytes, path_input, pick_folder, to_editor,
     },
     remote::{help, rows},
     state::State,
@@ -32,6 +32,8 @@ struct Entry {
 
 struct OpenFile {
     path: String,
+    /// What is in the volume
+    data: String,
     old: String,
     text: String,
 }
@@ -167,9 +169,11 @@ fn open(state: &mut State, path: String) {
         |mut client, app| async move {
             let args = ["read_file", path.as_str()];
             let output = help(&mut client, &app, &volume, &args, vec![]).await?;
-            let old = String::from_utf8(output).map_err(|_| format!("{} is not text", path))?;
+            let data = String::from_utf8(output).map_err(|_| format!("{} is not text", path))?;
+            let old = to_editor(&data);
             Ok(OpenFile {
                 path,
+                data,
                 text: old.clone(),
                 old,
             })
@@ -204,13 +208,17 @@ fn show_file(ui: &mut egui::Ui, state: &mut State) {
             .font(egui::TextStyle::Monospace)
             .desired_width(f32::INFINITY),
     );
-    let (path, old, new) = (file.path.clone(), file.old.clone(), file.text.clone());
     if close {
         page.files.open = None;
     }
     if !save {
         return;
     }
+    let Some(file) = &page.files.open else {
+        return;
+    };
+    let (path, old) = (file.path.clone(), file.data.clone());
+    let new = from_editor(&file.text, &old);
     state.ask(
         format!("Save {}?", path),
         "The app sees the new file at once, but it may only read it when it starts.".to_string(),
@@ -227,8 +235,8 @@ fn show_file(ui: &mut egui::Ui, state: &mut State) {
                 },
                 |page, new| {
                     if let Some(file) = &mut page.files.open {
-                        file.text = new.clone();
-                        file.old = new;
+                        file.old = file.text.clone();
+                        file.data = new;
                     }
                 },
             );

@@ -122,7 +122,7 @@ def run_sql(path, writable):
     # Later errors undo everything
     db.execute("BEGIN")
     statement = ""
-    for part in sys.stdin.read().split(";"):
+    for part in (sys.stdin.read() + "\n").split(";"):
         statement += part + ";"
         if not sqlite3.complete_statement(statement):
             continue

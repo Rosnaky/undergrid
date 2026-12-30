@@ -385,7 +385,8 @@ fn show_editor(ui: &mut egui::Ui, rows: &mut Rows, editing: &mut Option<Editing>
             rows.edits.insert((edit.row, edit.column), value);
         }
     }
-    if is_done || modal.should_close() {
+    // Not after a click next to it, the text would be lost
+    if is_done || modal.response.should_close() {
         *editing = None;
     }
 }

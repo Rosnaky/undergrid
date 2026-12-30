@@ -25,7 +25,7 @@ const COMPOSE: &str = r#"
 services:
   db:
     image: postgres:16-alpine
-    environment: {POSTGRES_USER: me, POSTGRES_PASSWORD: "${PASSWORD}", POSTGRES_DB: shop}
+    environment: {POSTGRES_USER: me, POSTGRES_PASSWORD: "${PASSWORD}", POSTGRES_DB: shop, POSTGRES_INITDB_ARGS: "--encoding=LATIN1 --locale=C"}
     restart: always
     volumes: ['pg:/var/lib/postgresql/data']
   # Like a client that knows another server
@@ -88,7 +88,7 @@ fn some(text: &str) -> Option<String> {
 /// The same edits have to work in both kinds of databases
 async fn check_edits(remote: &mut Remote, blob: &str) {
     let create = format!(
-        "CREATE TABLE \"my \"\"items\" (shop INTEGER, name TEXT, \"a b\" TEXT, price REAL, \
+        "CREATE TABLE \"my \"\"items\" (shop INTEGER, name TEXT, \"a b\" TEXT, found REAL, \
          data {blob}, PRIMARY KEY (shop, name));
          INSERT INTO \"my \"\"items\" VALUES (1, 'it''s', NULL, 1.5, NULL), (1, 'b', 'x', 2, NULL), \
          (2, 'b', '', 3, NULL), (10, 'c', 'y', 4, NULL);
@@ -113,7 +113,7 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
 
     let mut rows = remote.load(table).await;
     let names: Vec<_> = rows.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["shop", "name", "a b", "price", "data"]);
+    assert_eq!(names, ["shop", "name", "a b", "found", "data"]);
     assert_eq!(rows.rows.len(), 4);
     let quoted = rows.rows.iter().position(|r| r[1] == some("it's")).unwrap();
     let b = rows
@@ -146,6 +146,11 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
     assert!(find("2", "b").is_none());
     assert_eq!(rows.rows[3][0], some("10"));
 
+    // Not only read back like it was sent
+    let length = "SELECT length(\"a b\") FROM \"my \"\"items\" WHERE name = 'it''s' -- end";
+    let length = remote.sql(length, false).await.unwrap();
+    assert!(length.contains(&text.chars().count().to_string()));
+
     // Someone else changed a row, so the other changes are not saved either
     let mut mixed = rows.clone();
     mixed.added.push([(0, some("10")), (1, some("x"))].into());
@@ -159,7 +164,25 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
     let long = "x".repeat(5000);
     let update = format!("UPDATE \"my \"\"items\" SET \"a b\" = '{long}'");
     remote.sql(&update, true).await.unwrap();
-    assert!(is_cut(&remote.load(table).await.rows[0][2]));
+    let mut rows = remote.load(table).await;
+    assert!(is_cut(&rows.rows[0][2]));
+    let update = "UPDATE \"my \"\"items\" SET \"a b\" = 'y' || \"a b\"";
+    remote.sql(update, true).await.unwrap();
+    rows.deleted.insert(0);
+    let error = remote.save(table, &rows).await.unwrap_err();
+    assert!(error.contains("changed meanwhile"), "{}", error);
+    let mut rows = remote.load(table).await;
+    rows.deleted.insert(0);
+    remote.save(table, &rows).await.unwrap();
+
+    // Saved, even if there is too much to show
+    let sql = "WITH RECURSIVE long(n, a) AS (SELECT 1, CAST('zzzz' AS TEXT) \
+               UNION ALL SELECT n + 1, a || a FROM long WHERE n < 21) \
+               INSERT INTO no_key SELECT a FROM long WHERE n > 18; SELECT a FROM no_key;";
+    let shown = remote.sql(sql, true).await;
+    assert!(shown.unwrap().ends_with("(there was more output)"));
+    let count = remote.sql("SELECT count(*) + 100 FROM no_key", false).await;
+    assert!(count.unwrap().contains("104"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

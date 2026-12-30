@@ -414,7 +414,10 @@ fn save_token(text: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
     use mesh::{
         auth::Token,
         undergrid::{App, AppStatus, GetAppsResponse},
@@ -491,6 +494,42 @@ mod tests {
         window.get_by_label("Discard").click();
         window.run_steps(3);
         assert!(window.state().app.is_none());
+    }
+
+    #[test]
+    fn late_answers_are_forgotten() {
+        let mut state = State::new(egui::Context::default()).unwrap();
+        state.target = Some(Target {
+            address: "http://127.0.0.1:1".to_string(),
+            token: Token::new(&"a".repeat(32)).unwrap(),
+        });
+        for is_reopened in [false, true] {
+            state.app = Some(AppPage::new("pineventory".to_string()));
+            pages::app::load(&mut state, |_, _| async { Ok(()) }, |_, _| {});
+            if is_reopened {
+                state.app = Some(AppPage::new("pineventory".to_string()));
+            }
+            state.net.wait_for_update()(&mut state);
+            let page = state.app.as_ref().unwrap();
+            assert_eq!(page.error.is_none(), is_reopened);
+        }
+    }
+
+    #[test]
+    fn settings_wait_for_an_answer() {
+        let mut window = window("http://127.0.0.1:1");
+        let mut page = AppPage::new("pineventory".to_string());
+        page.open_env("TOKEN=hunter2");
+        page.settings.edit("TOKEN=new");
+        window.state_mut().app = Some(page);
+        for is_loading in [false, true] {
+            window.state_mut().app.as_mut().unwrap().is_loading = is_loading;
+            window.run_steps(2);
+            for label in ["Show", "Discard changes", "Save and restart app..."] {
+                let node = window.get_by_label(label);
+                assert_eq!(node.accesskit_node().is_disabled(), is_loading);
+            }
+        }
     }
 
     #[test]

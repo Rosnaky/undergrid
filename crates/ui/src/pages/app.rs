@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use cli::{Error, apps, message};
 use eframe::egui;
@@ -28,6 +31,8 @@ enum Tab {
 /// One app with its tabs
 pub struct AppPage {
     pub id: String,
+    /// Tells this page from an earlier one of the same app
+    opened: Arc<()>,
     tab: Tab,
     pub error: Option<String>,
     pub is_loading: bool,
@@ -48,6 +53,7 @@ impl AppPage {
     pub fn new(id: String) -> Self {
         Self {
             id,
+            opened: Arc::new(()),
             tab: Tab::Logs,
             error: None,
             is_loading: false,
@@ -163,7 +169,7 @@ pub fn retry(state: &mut State) {
     }
 }
 
-/// Ask the machine of the app, and forget the answer if another app was opened meanwhile
+/// Ask the machine of the app, and forget the answer if the page was closed meanwhile
 pub fn load<T: Send + 'static, F>(
     state: &mut State,
     work: impl FnOnce(cli::Client, String) -> F + Send + 'static,
@@ -176,14 +182,15 @@ pub fn load<T: Send + 'static, F>(
     };
     page.is_loading = true;
     page.error = None;
-    let id = page.id.clone();
+    let (id, opened) = (page.id.clone(), page.opened.clone());
     state.net.spawn(async move {
         let result = match target.connect().await {
-            Ok(client) => work(client, id.clone()).await,
+            Ok(client) => work(client, id).await,
             Err(e) => Err(e),
         };
         move |state: &mut State| {
-            let Some(page) = state.app.as_mut().filter(|p| p.id == id) else {
+            let page = state.app.as_mut();
+            let Some(page) = page.filter(|p| Arc::ptr_eq(&p.opened, &opened)) else {
                 return;
             };
             page.is_loading = false;
