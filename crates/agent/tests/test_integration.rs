@@ -2658,8 +2658,8 @@ async fn wait_for_app(
     false
 }
 
-// Needs Docker
-#[tokio::test]
+// Needs Docker, which would block the heartbeats on a single thread
+#[tokio::test(flavor = "multi_thread")]
 async fn app_is_deployed_restarted_and_removed() {
     use mesh::undergrid::{
         App, AppAction, ChangeAppRequest, DeployAppRequest, GetAppLogsRequest, GetAppsRequest,
@@ -2855,8 +2855,8 @@ fn push_request(
     )
 }
 
-// Needs Docker
-#[tokio::test]
+// Needs Docker, which would block the heartbeats on a single thread
+#[tokio::test(flavor = "multi_thread")]
 async fn app_moves_with_its_data() {
     use mesh::undergrid::{
         App, AppAction, ChangeAppRequest, DeployAppRequest, MoveAppRequest, PullVolumeRequest,
@@ -2908,22 +2908,8 @@ volumes: {data: {}}
         ..Default::default()
     };
     let mut client = pool.get(&addr(&nodes[0])).await.unwrap();
-    let mut error = String::new();
-    for _ in 0..5 {
-        // The leader can change on a slow machine
-        let request = DeployAppRequest {
-            app: Some(app.clone()),
-        };
-        error = match client.deploy_app(request).await {
-            Ok(response) => response.into_inner().error,
-            Err(e) => e.to_string(),
-        };
-        if error.is_empty() {
-            break;
-        }
-        sleep(Duration::from_secs(1)).await;
-    }
-    assert_eq!(error, "");
+    let deployed = client.deploy_app(DeployAppRequest { app: Some(app) }).await;
+    assert!(deployed.unwrap().into_inner().accepted);
 
     let place = || async {
         for _ in 0..200 {
@@ -3116,8 +3102,8 @@ volumes: {data: {}}
     }
 }
 
-// Needs Docker
-#[tokio::test]
+// Needs Docker, which would block the heartbeats on a single thread
+#[tokio::test(flavor = "multi_thread")]
 async fn volumes_of_an_older_app_are_not_reused() {
     let dir = temp_dir();
     let port = allocate_port();
