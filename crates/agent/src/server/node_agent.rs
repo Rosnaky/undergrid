@@ -489,6 +489,7 @@ impl NodeAgent for NodeAgentService {
 
         // A restart must not interrupt copying data
         let locks = self.state.read().await.all_app_locks();
+        let count = locks.len();
         let wait = async {
             let mut held = Vec::new();
             for lock in locks {
@@ -499,8 +500,14 @@ impl NodeAgent for NodeAgentService {
         let held = tokio::time::timeout(BUSY_TIMEOUT, wait)
             .await
             .map_err(|_| Status::unavailable("the data of an app is being copied"))?;
-        if !self.state.read().await.running_tasks.is_empty() {
-            return Err(Status::unavailable("it is running a task"));
+        {
+            let s = self.state.read().await;
+            if s.all_app_locks().len() > count {
+                return Err(Status::unavailable("it is receiving a new app"));
+            }
+            if !s.running_tasks.is_empty() {
+                return Err(Status::unavailable("it is running a task"));
+            }
         }
         update::install(&bin).await.map_err(Status::internal)?;
 

@@ -41,7 +41,8 @@ if [ $# -eq 0 ] && [ -f "$service" ]; then
     set -- "${options[@]}"
 fi
 
-UNDERGRID_VERSION=$(git rev-parse --short=12 HEAD 2> /dev/null || echo dev)
+# Own changes must not look like the release of this commit
+UNDERGRID_VERSION=$(git describe --always --dirty --abbrev=12 --exclude '*' 2> /dev/null || echo dev)
 export UNDERGRID_VERSION
 cargo build --release --locked -p agent -p cli
 # Finds wrong options before they end up in the service

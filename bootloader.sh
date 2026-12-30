@@ -17,4 +17,8 @@ elif [ -e "$bin/trial" ] && [ -d "$bin/previous" ]; then
     mv "$bin/previous" "$bin/current"
     rm "$bin/trial"
 fi
+if [ -e "$bin/trial" ]; then
+    # A version that hangs does not exit by itself. The agent keeps this process ID
+    (sleep 60; [ ! -e "$bin/trial" ] || kill -9 $$) > /dev/null 2>&1 &
+fi
 exec "$bin/current/agent" "$@"

@@ -46,7 +46,7 @@ undergrid --node http://<NODE_IP>:7070 node update [hostname] --commit <hash>
 ```
 With `--commit` they get the version of that commit instead of the latest one, for example to go back. It has to be a commit on `main`. The next `node update` without it installs the latest version again.
 
-Nodes are updated one after another, and running apps are not stopped. If a new version does not work, the bootloader goes back to the old one and the remaining nodes are not updated. A node that is running a task refuses, so try again later.
+Nodes are updated one after another, and running apps are not stopped. If a new version does not work, the bootloader goes back to the old one and the remaining nodes are not updated. A node that is running a task refuses, so try again later. Nodes that are offline are not listed and not updated, so run it again when they are back.
 
 There are releases for Linux on x86-64 (Intel and AMD) and ARM64, like a Raspberry Pi or a Linux VM on an Apple silicon Mac. The agent does not run on macOS itself, but each release also has the command line tool for it, `undergrid-cli-macos-aarch64.tar.gz`. With both kinds of processors in a cluster, the images of your apps have to support both.
 

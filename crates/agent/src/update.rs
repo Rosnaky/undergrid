@@ -55,6 +55,10 @@ pub async fn download(
     releases: &str,
     commit: Option<&str>,
 ) -> Result<Option<String>, String> {
+    if bin.join("trial").exists() {
+        // Another one would replace the last version that is known to work
+        return Err("it is still testing the last update".to_string());
+    }
     let release = release_path(commit).await?;
     let dir = bin.join("download");
     let _ = fs::remove_dir_all(&dir).await;
@@ -197,6 +201,10 @@ mod tests {
         install(&bin).await.unwrap();
         assert!(bin.join("next/agent").exists());
 
+        fs::write(bin.join("trial"), "").unwrap();
+        assert!(download(&bin, &url, None).await.is_err());
+        fs::remove_file(bin.join("trial")).unwrap();
+
         let commit = "0123456789abcdef";
         assert!(download(&bin, &url, Some(commit)).await.is_err());
         fs::create_dir_all(root.join("new/download")).unwrap();
@@ -229,6 +237,7 @@ mod tests {
             let output = Command::new(bootloader)
                 .arg("x")
                 .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
                 .output();
             String::from_utf8(output.unwrap().stdout).unwrap()
         };
@@ -251,6 +260,14 @@ mod tests {
         fs::remove_dir_all(bin.join("previous")).unwrap();
         fs::rename(bin.join("current"), bin.join("previous")).unwrap();
         assert_eq!(start(), "v4 x\n");
+        assert_eq!(start(), "v3 x\n");
+
+        // Hangs until the bootloader stops it, which takes a second here
+        script(&home.join("sleep"), "exec /bin/sleep 1");
+        add("next", "v5");
+        let hang = "while :; do /bin/sleep 0.1; done";
+        script(&bin.join("next/agent"), hang);
+        assert_eq!(start(), "");
         assert_eq!(start(), "v3 x\n");
         fs::remove_dir_all(home).unwrap();
     }
