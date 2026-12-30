@@ -294,8 +294,7 @@ impl Orchestrator {
         };
         app.failed_nodes.remove(&req.to_node_id);
         app.node_id = req.to_node_id.clone();
-        // The new node got newer data
-        app.restore = None;
+        app.restore = req.restore;
         app.empty = false;
         Ok(())
     }

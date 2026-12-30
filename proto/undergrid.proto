@@ -476,6 +476,8 @@ message AssignAppRequest {
     string to_node_id = 3;
     uint64 created_ms = 4;
     string deployment = 5;
+    // Set if the new node did not get the data and has to use a copy
+    Restore restore = 6;
 }
 
 message AssignAppResponse {}

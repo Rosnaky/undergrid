@@ -125,6 +125,11 @@ impl AppData {
         self.compose.up(&config, false).await
     }
 
+    /// Containers can run on for minutes after `app stop`
+    pub async fn is_running(&self) -> Result<bool, String> {
+        Ok(super::is_running(&self.compose.services().await?))
+    }
+
     pub async fn pause(&self) -> Result<(), String> {
         self.compose.pause().await
     }

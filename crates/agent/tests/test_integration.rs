@@ -3172,6 +3172,7 @@ async fn app_is_not_assigned_to_a_node_that_left() {
         to_node_id: "gone".to_string(),
         created_ms: 1,
         deployment: agent::apps::deployment(&app),
+        restore: None,
     };
     let mut client = pool
         .get(&format!("http://127.0.0.1:{}", node.port))
@@ -3757,6 +3758,67 @@ async fn old_copies_do_not_replace_newer_ones() {
 
     shutdown_node(a);
     shutdown_node(b);
+}
+
+#[tokio::test]
+async fn app_that_waits_for_its_copy_can_be_moved() {
+    use mesh::undergrid::{App, MoveAppRequest, Restore, node_agent_server::NodeAgent};
+    use tonic::Request;
+
+    let mut a = start_node("A", allocate_port()).await;
+    let mut b = start_node("B", allocate_port()).await;
+    let dirs = [temp_dir(), temp_dir()];
+    for (node, dir) in [&a, &b].into_iter().zip(&dirs) {
+        node.state.write().await.load(dir).unwrap();
+    }
+    wire_peers(&[&a, &b]).await;
+    let pool = ClientPool::new(test_token());
+    run_raft_ticks(&[&a.state, &b.state], &pool, Duration::from_millis(3000)).await;
+    if !matches!(a.state.read().await.raft.role, raft::Role::Leader) {
+        std::mem::swap(&mut a, &mut b);
+    }
+    set_fake_resources(&a.state).await;
+    let restore = Some(Restore { id: 1, taken_ms: 5 });
+    let app = |id: &str, cpu_cores| App {
+        id: id.to_string(),
+        node_id: a.node_id.clone(),
+        created_ms: 1,
+        cpu_cores,
+        restore,
+        ..Default::default()
+    };
+    let mut s = a.state.write().await;
+    for app in [app("small", 1.0), app("large", 100.0)] {
+        s.orchestrator.apps.insert(app.id.clone(), app);
+    }
+    drop(s);
+
+    let service = NodeAgentService::new(a.state.clone(), pool.clone());
+    let move_app = async |id: &str| {
+        let request = MoveAppRequest {
+            app_id: id.to_string(),
+            hostname: b.node_id.clone(),
+        };
+        service.move_app(Request::new(request)).await
+    };
+    let states = [&a.state, &b.state];
+    let ticks = run_raft_ticks(&states, &pool, Duration::from_millis(1500));
+    let moves = async { (move_app("small").await, move_app("large").await) };
+    let moves = tokio::time::timeout(Duration::from_secs(5), moves);
+    let (_, moved) = tokio::join!(ticks, moves);
+    let (small, large) = moved.unwrap();
+    small.unwrap();
+    assert!(large.unwrap_err().message().contains("enough free"));
+    let s = a.state.read().await;
+    assert_eq!(s.orchestrator.apps["small"].node_id, b.node_id);
+    assert_eq!(s.orchestrator.apps["small"].restore, restore);
+    assert_eq!(s.orchestrator.apps["large"].node_id, a.node_id);
+    drop(s);
+    shutdown_node(a);
+    shutdown_node(b);
+    for dir in dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

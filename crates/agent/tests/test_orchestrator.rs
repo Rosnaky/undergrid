@@ -747,6 +747,7 @@ fn app_is_only_assigned_if_it_did_not_change_during_the_move() {
         to_node_id: "B".to_string(),
         created_ms: o.apps["a"].created_ms,
         deployment: agent::apps::deployment(&o.apps["a"]),
+        restore: None,
     };
 
     let update = mesh::undergrid::App {
@@ -786,6 +787,7 @@ fn failing_app_does_not_return_to_a_node_it_failed_on() {
         to_node_id: "B".to_string(),
         created_ms: o.apps["a"].created_ms,
         deployment: agent::apps::deployment(&o.apps["a"]),
+        restore: None,
     };
     o.assign_app(&request).unwrap();
     o.mark_failed("a", "A");

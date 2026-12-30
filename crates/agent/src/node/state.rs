@@ -6,7 +6,7 @@ use std::{
 };
 
 use mesh::undergrid::{
-    AppReport, CopySource, JobSnapshot, NodeCopies, NodeInfo, ReplicateJobsRequest,
+    App, AppReport, CopySource, JobSnapshot, NodeCopies, NodeInfo, ReplicateJobsRequest,
     ResourceSnapshot,
 };
 use raft::{DataVersion, RaftNode, Role};
@@ -262,6 +262,16 @@ impl NodeState {
     pub fn is_failing(&self, app_id: &str, node_id: &str) -> bool {
         let report = self.app_reports.get(app_id);
         report.is_some_and(|r| r.failing && r.node_id == node_id)
+    }
+
+    pub fn has_room(&self, node_id: &str, app: &App) -> bool {
+        self.free_resources().iter().any(|node| {
+            node.node_id == node_id
+                && node.available_cpu >= app.cpu_cores
+                && node.available_memory_bytes >= app.memory_bytes
+                && node.available_disk_bytes >= app.disk_bytes
+                && (!app.gpu || node.available_gpu > 0)
+        })
     }
 
     /// Free resources of each node

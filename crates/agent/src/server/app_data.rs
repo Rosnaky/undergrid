@@ -154,10 +154,14 @@ impl NodeAgentService {
 
     pub(super) async fn move_app_away(&self, req: MoveAppRequest) -> Result<(), Status> {
         let _lock = self.lock_app(&req.app_id).await?;
-        let (app, data) = self.placed_app(&req.app_id).await?;
+        let (app, data) = self.app_here(&req.app_id).await?;
+        let is_restoring = needs_restore(&self.state.read().await.apps_dir(), &app);
+        if !is_restoring {
+            self.placed_app(&req.app_id).await?;
+        }
         let is_failing = (self.state.read().await).is_failing(&app.id, &app.node_id);
         // A failing app may never have started
-        if !is_failing {
+        if !is_failing && !is_restoring {
             self.own_app(&req.app_id).await?;
         }
         let (target_id, addr) = {
@@ -176,6 +180,20 @@ impl NodeAgentService {
                 _ => return Err(failed("Several nodes have this name, use the node ID")),
             }
         };
+        let assign = AssignAppRequest {
+            app_id: app.id.clone(),
+            from_node_id: app.node_id.clone(),
+            to_node_id: target_id,
+            created_ms: app.created_ms,
+            deployment: deployment(&app),
+            restore: app.restore.filter(|_| is_restoring),
+        };
+        if is_restoring {
+            // There is no data here yet, the other node uses the copy
+            self.assign(assign).await?;
+            self.wait_until_moved(&app).await;
+            return Ok(());
+        }
         if let Some(path) = data.unnamed_volume().await.map_err(failed)? {
             return Err(failed(format!(
                 "The data in {} would be lost, add a named volume for it in docker-compose.yml",
@@ -194,13 +212,6 @@ impl NodeAgentService {
         }
 
         // From here on the volumes on this node are the copy
-        let assign = AssignAppRequest {
-            app_id: app.id.clone(),
-            from_node_id: app.node_id.clone(),
-            to_node_id: target_id,
-            created_ms: app.created_ms,
-            deployment: deployment(&app),
-        };
         let newest = self.newest_copy(&app).await.map_or(0, |(c, _)| c.taken_ms);
         let result = match data.mark_spare(&app, Some(newest)) {
             Ok(()) => self.assign(assign).await,
@@ -211,11 +222,15 @@ impl NodeAgentService {
             let _ = self.resume(&app, &data).await;
             return Err(e);
         }
-        // Until this node knows about the move it would start the app again
+        self.wait_until_moved(&app).await;
+        Ok(())
+    }
+
+    /// Until this node knows about the move it would start the app again
+    async fn wait_until_moved(&self, app: &App) {
         while (self.find_app(&app.id).await).is_ok_and(|a| a.node_id == app.node_id) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(())
     }
 
     /// Repeat until the answer is certain, or the app could run on both nodes
@@ -245,19 +260,8 @@ impl NodeAgentService {
             if current.is_none_or(|a| a.node_id == s.raft.node_id) {
                 return Err(failed("The app is already on this node or unknown"));
             }
-            let free = s.free_resources();
-            let has_room = free.iter().any(|node| {
-                node.node_id == s.raft.node_id
-                    && node.available_cpu >= app.cpu_cores
-                    && node.available_memory_bytes >= app.memory_bytes
-                    && node.available_disk_bytes >= app.disk_bytes
-                    && (!app.gpu || node.available_gpu > 0)
-            });
-            if !has_room {
-                return Err(failed(format!(
-                    "{} does not have enough free CPU, memory, disk or a GPU",
-                    s.hostname
-                )));
+            if !s.has_room(&s.raft.node_id, &app) {
+                return Err(failed(no_room(&s.hostname)));
             }
         }
         let data = self.app_data(&app.id).await;
@@ -338,6 +342,13 @@ impl NodeAgentService {
             self.remove_spares(SPARE_MIN_AGE).await;
         }
     }
+}
+
+pub(super) fn no_room(hostname: &str) -> String {
+    format!(
+        "{} does not have enough free CPU, memory, disk or a GPU",
+        hostname
+    )
 }
 
 /// Replace the files of all volumes once everything has arrived

@@ -149,7 +149,11 @@ impl NodeAgentService {
             let Ok((app, data)) = self.own_app(&app.id).await else {
                 continue;
             };
-            let result = self.take_copy(&app, &data, app.running).await;
+            // Wait for the last changes, nothing is copied after that
+            if !app.running && data.is_running().await.unwrap_or(true) {
+                continue;
+            }
+            let result = self.take_copy(&app, &data).await;
             let failures = attempts.get(&k).map_or(0, |a| a.failures);
             let attempt = Attempt {
                 at: Instant::now(),
@@ -174,7 +178,7 @@ impl NodeAgentService {
     }
 
     /// Save an app and its volumes, the app must be locked
-    async fn take_copy(&self, app: &App, data: &AppData, pause: bool) -> Result<(), String> {
+    async fn take_copy(&self, app: &App, data: &AppData) -> Result<(), String> {
         if let Some(path) = data.unnamed_volume().await? {
             return Err(format!(
                 "The data in {} would be missing, add a named volume for it in docker-compose.yml",
@@ -189,8 +193,7 @@ impl NodeAgentService {
         let taken_ms = now_ms();
 
         // Like a power cut for the copy, databases can recover from that
-        let paused = if pause { data.pause().await } else { Ok(()) };
-        let written = match paused {
+        let written = match data.pause().await {
             Ok(()) => {
                 let (tx, rx) = mpsc::channel(4);
                 let mut stream = ReceiverStream::new(rx);
@@ -212,7 +215,7 @@ impl NodeAgentService {
             }
             Err(e) => Err(e),
         };
-        let resumed = if pause { data.unpause().await } else { Ok(()) };
+        let resumed = data.unpause().await;
 
         let result = match (written, resumed) {
             (Ok(bytes), Ok(())) => {
@@ -537,7 +540,7 @@ impl NodeAgentService {
         if !is_restoring && !keep_volumes {
             let copied = async {
                 data.stop().await?;
-                self.take_copy(&app, &data, false).await
+                self.take_copy(&app, &data).await
             };
             if let Err(e) = copied.await {
                 let _ = self.resume(&app, &data).await;

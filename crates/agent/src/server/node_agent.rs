@@ -39,7 +39,7 @@ use crate::{
     orchestrator::{
         Orchestrator, is_valid_app_id, orchestrator_error::OrchestratorError, task_key,
     },
-    server::app_copies::COPIES_UNKNOWN,
+    server::{app_copies::COPIES_UNKNOWN, app_data::no_room},
     system::SystemSnapshot,
     update,
 };
@@ -950,6 +950,16 @@ impl NodeAgent for NodeAgentService {
                 Ok(false) => Status::unavailable("A majority of nodes did not confirm"),
                 _ => Status::failed_precondition("The other node left the cluster"),
             });
+        }
+        // Otherwise the new node has checked this before it got the data
+        if req.restore.is_some() {
+            let s = self.state.read().await;
+            let app = s.orchestrator.apps.get(&req.app_id);
+            if let Some(app) = app.filter(|a| a.node_id != req.to_node_id)
+                && !s.has_room(&req.to_node_id, app)
+            {
+                return Err(Status::failed_precondition(no_room("The other node")));
+            }
         }
         let assign = |o: &mut Orchestrator| {
             o.assign_app(&req)?;

@@ -381,10 +381,7 @@ async fn update(
         services = compose.services().await?;
     }
     if !app.running {
-        if services
-            .iter()
-            .any(|s| s.state != "exited" && s.state != "created")
-        {
+        if is_running(&services) {
             tracing::info!(app = %id, "Stopping app");
             compose.stop().await?;
         }
@@ -442,6 +439,12 @@ async fn update(
         restarted: unhealthy,
         is_broken,
     })
+}
+
+fn is_running(services: &[ServiceReport]) -> bool {
+    services
+        .iter()
+        .any(|s| s.state != "exited" && s.state != "created")
 }
 
 fn is_broken(services: &[ServiceReport], always_running: &[String]) -> Option<bool> {
