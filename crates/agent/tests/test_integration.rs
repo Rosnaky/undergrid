@@ -3615,9 +3615,9 @@ volumes: {data: {}}
     data.mark_spare(&moved, Some(copy.taken_ms)).unwrap();
     let restored = client.restore_app(restore).await.unwrap();
     assert_eq!(restored.into_inner().error, "");
-    wait_until(&|| !web(new, "running").is_empty()).await;
+    // The container from before could still be running
+    wait_until(&|| data.spare().is_none() && !web(new, "running").is_empty()).await;
     assert_eq!(in_volume(&volume(new), "cat file"), "three\n");
-    assert_eq!(data.spare(), None);
 
     // An app that has to start empty does not use older volumes
     client.remove_app(keep).await.unwrap();

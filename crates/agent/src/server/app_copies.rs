@@ -248,7 +248,19 @@ impl NodeAgentService {
     pub async fn share_copies(&self) {
         for _ in 0..MAX_ORDERS {
             let result = match self.ask_for_order(None).await {
-                Ok(Some(Order::Fetch(source))) => self.download_copy(source).await,
+                Ok(Some(Order::Fetch(source))) => {
+                    // A new leader has to know the copies before apps can be brought back
+                    let report = async {
+                        loop {
+                            tokio::time::sleep(SHARE_INTERVAL).await;
+                            let _ = self.ask_for_order(None).await;
+                        }
+                    };
+                    tokio::select! {
+                        result = self.download_copy(source) => result,
+                        () = report => unreachable!(),
+                    }
+                }
                 Ok(Some(Order::Delete(copy))) => self.delete_own_copy(&copy).await,
                 Ok(_) => return,
                 Err(e) => {
@@ -445,10 +457,12 @@ impl NodeAgentService {
             data.mark_restored(app)?;
             return data.unmark_spare();
         }
+        // Spare volumes are better than nothing
+        let newest = newest.ok_or("No online machine has the copy")?;
         data.make_room().await?;
 
         tracing::info!(app = %app.id, "Bringing back the data from a copy");
-        match newest.ok_or("No online machine has the copy")? {
+        match newest {
             (_, Some(source)) => {
                 let mut stream = self.fetch(&source).await?;
                 self.restore_from(&current, &data, &mut stream).await

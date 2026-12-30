@@ -13,9 +13,9 @@ use mesh::{
     auth::{AddToken, Token},
     secrets, transfer,
     undergrid::{
-        App, AppAction, AppStatus, ChangeAppRequest, ChangeAppResponse, CopyInfo, DeployAppRequest,
-        ForgetAppRequest, GetAppLogsRequest, GetAppsRequest, GetAppsResponse, MoveAppRequest,
-        PullVolumeRequest, RemoveAppRequest, RestoreAppRequest, VolumeTarget,
+        App, AppAction, AppStatus, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource,
+        DeployAppRequest, ForgetAppRequest, GetAppLogsRequest, GetAppsRequest, GetAppsResponse,
+        MoveAppRequest, PullVolumeRequest, RemoveAppRequest, RestoreAppRequest, VolumeTarget,
         node_agent_client::NodeAgentClient, volume_data::Part,
     },
 };
@@ -321,7 +321,11 @@ fn holders(known: &GetAppsResponse, copy: &CopyInfo) -> Vec<String> {
         (s.copy.as_ref())
             .is_some_and(|c| (&c.app_id, c.created_ms) == (&copy.app_id, copy.created_ms))
     });
-    sources.map(|s| s.hostname.clone()).collect()
+    let describe = |s: &CopySource| match &s.copy {
+        Some(c) if c.taken_ms < copy.taken_ms => format!("{} ({})", s.hostname, describe_copy(c)),
+        _ => s.hostname.clone(),
+    };
+    sources.map(describe).collect()
 }
 
 /// Copies of removed apps, named after the app and the day it was created
@@ -685,4 +689,29 @@ fn describe(status: &AppStatus) -> String {
         text += &format!("  Problem: {}\n", report.error.replace('\n', "\n    "));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_copies_are_shown_as_older() {
+        let source = |hostname: &str, taken_ms| CopySource {
+            copy: Some(CopyInfo {
+                app_id: "x".to_string(),
+                taken_ms,
+                ..Default::default()
+            }),
+            hostname: hostname.to_string(),
+            ..Default::default()
+        };
+        let known = GetAppsResponse {
+            copies: vec![source("a", 2), source("b", 1)],
+            ..Default::default()
+        };
+        let places = holders(&known, &newest_copies(&known)[0]);
+        assert_eq!(places[0], "a");
+        assert!(places[1].starts_with("b (copy from"), "{}", places[1]);
+    }
 }
