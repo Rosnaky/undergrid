@@ -3450,7 +3450,10 @@ volumes: {data: {}}
     let volumes = other.get_app_volumes(GetAppVolumesRequest {
         app_id: "test".to_string(),
     });
-    assert_eq!(volumes.await.unwrap().into_inner().volumes, ["data"]);
+    assert_eq!(
+        volumes.await.unwrap().into_inner().volumes,
+        ["data", "unused"]
+    );
     let mut run = async |place, script: &str| {
         let request = RunInAppRequest {
             app_id: "test".to_string(),

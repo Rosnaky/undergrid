@@ -52,6 +52,9 @@ impl NodeAgentService {
                 } else {
                     HELPER_IMAGE
                 };
+                let mut s = self.state.write().await;
+                s.changed_apps.insert(req.app_id.clone());
+                drop(s);
                 run::run_in_volume(&volume, image, &req.command, &req.input).await
             }
             None => return Err(Status::invalid_argument("Missing service or volume")),
