@@ -37,21 +37,23 @@ impl NodeAgentService {
         tracing::info!(app = %req.app_id, place = ?req.place, "Running a command");
         match &req.place {
             Some(Place::Service(service)) => {
-                // Docker refuses while the containers are paused for a copy
-                drop(self.lock_app(&req.app_id).await?);
+                // A copy would pause the command, and a move would stop it
+                let _lock = self.lock_app(&req.app_id).await?;
                 let (_, data) = self.app_here(&req.app_id).await?;
                 run::run_in_service(data.exec(service, &req.command), &req.input).await
             }
             Some(Place::Volume(volume)) => {
-                // Not in the middle of a copy or a move
-                let _lock = self.lock_app(&req.app_id).await?;
-                let (_, data) = self.placed_app(&req.app_id).await?;
-                let volume = data.volume(volume).await.map_err(failed)?;
                 let image = if req.with_python {
                     PYTHON_IMAGE
                 } else {
                     HELPER_IMAGE
                 };
+                // Can take long, and the app is not watched while it is locked
+                run::pull_missing(image).await.map_err(failed)?;
+                // Not in the middle of a copy or a move
+                let _lock = self.lock_app(&req.app_id).await?;
+                let (_, data) = self.placed_app(&req.app_id).await?;
+                let volume = data.volume(volume).await.map_err(failed)?;
                 let mut s = self.state.write().await;
                 s.changed_apps.insert(req.app_id.clone());
                 drop(s);

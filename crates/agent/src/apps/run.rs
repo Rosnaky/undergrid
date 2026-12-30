@@ -11,13 +11,8 @@ use crate::apps::compose::{START_TIMEOUT, TIMEOUT, docker, output};
 const MAX_OUTPUT: u64 = 3 * 1024 * 1024;
 const MAX_ERRORS: u64 = 64 * 1024;
 
-/// Run a command in a new container that only has the volume
-pub async fn run_in_volume(
-    volume: &str,
-    image: &str,
-    command: &[String],
-    input: &[u8],
-) -> Result<RunInAppResponse, String> {
+/// Download an image if it is missing
+pub async fn pull_missing(image: &str) -> Result<(), String> {
     let mut inspect = docker();
     inspect.args(["image", "inspect", image]);
     if output(inspect, None, TIMEOUT).await.is_err() {
@@ -25,13 +20,24 @@ pub async fn run_in_volume(
         pull.args(["pull", "--quiet", image]);
         output(pull, None, START_TIMEOUT).await?;
     }
+    Ok(())
+}
 
+/// Run a command in a new container that only has the volume
+pub async fn run_in_volume(
+    volume: &str,
+    image: &str,
+    command: &[String],
+    input: &[u8],
+) -> Result<RunInAppResponse, String> {
     let name = format!("undergrid-run-{}", uuid::Uuid::new_v4());
     let mut cmd = docker();
     cmd.args(["run", "--rm", "-i", "--init", "--network", "none"])
         .args(["--name", &name, "-w", "/volume", "-v"])
         .arg(format!("{}:/volume", volume))
         .arg(image)
+        // The container goes on if the agent stops
+        .args(["timeout", "-s", "KILL", &TIMEOUT.as_secs().to_string()])
         .args(command);
     let result = run(cmd, input, TIMEOUT, MAX_OUTPUT).await;
     if result.as_ref().map_or(true, |r| r.truncated) {

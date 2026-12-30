@@ -3494,6 +3494,18 @@ volumes: {data: {}}
         assert!(result.is_err(), "Ran during a copy");
     }
     drop(lock);
+    let lock = nodes[old].state.write().await.app_lock("test");
+    for place in [web_service(), data_volume()] {
+        let is_locked = async {
+            sleep(Duration::from_millis(1500)).await;
+            for _ in 0..15 {
+                assert!(lock.try_lock().is_err(), "A copy could pause the command");
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let (result, ()) = tokio::join!(run(place, "sleep 4"), is_locked);
+        assert_eq!(result.unwrap().exit_code, 0);
+    }
 
     // Settings that were changed meanwhile are not overwritten
     let files = GetAppFilesRequest {
