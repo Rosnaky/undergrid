@@ -222,13 +222,13 @@ message GetNodesResponse {
 }
 
 message UpdateNodeRequest {
-    // The latest release if empty
-    string commit = 1;
+    // The latest release if not set
+    optional string commit = 1;
 }
 
 message UpdateNodeResponse {
-    // The node restarts with this version, empty if it already runs it
-    string version = 1;
+    // The node restarts with this version, not set if it already runs it
+    optional string version = 1;
 }
 
 // Submit Job Request

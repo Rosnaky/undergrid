@@ -28,10 +28,10 @@ pub fn releases() -> String {
 }
 
 /// Folder of the release of a commit, or of the latest one
-async fn release_path(commit: &str) -> Result<String, String> {
-    if commit.is_empty() {
+async fn release_path(commit: Option<&str>) -> Result<String, String> {
+    let Some(commit) = commit else {
         return Ok("latest/download".to_string());
-    }
+    };
     if !(7..=40).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("a commit has 7 to 40 characters, 0-9 and a-f".to_string());
     }
@@ -50,7 +50,11 @@ async fn release_path(commit: &str) -> Result<String, String> {
 }
 
 /// Download the version of a commit, or the latest one. Returns None if it is already running
-pub async fn download(bin: &Path, releases: &str, commit: &str) -> Result<Option<String>, String> {
+pub async fn download(
+    bin: &Path,
+    releases: &str,
+    commit: Option<&str>,
+) -> Result<Option<String>, String> {
     let release = release_path(commit).await?;
     let dir = bin.join("download");
     let _ = fs::remove_dir_all(&dir).await;
@@ -69,9 +73,9 @@ pub async fn download(bin: &Path, releases: &str, commit: &str) -> Result<Option
         "-o",
     ]);
     run(curl.arg(&archive).arg(&url)).await.map_err(|e| {
-        if commit.is_empty() {
+        let Some(commit) = commit else {
             return e;
-        }
+        };
         format!(
             "no release of commit {}, only merges to main have one: {}",
             commit, e
@@ -180,31 +184,31 @@ mod tests {
         let (new, same) = ("echo agent v2", format!("echo agent {}", VERSION));
 
         let url = release(&root.join("same"), &same, &same);
-        assert_eq!(download(&bin, &url, "").await, Ok(None));
+        assert_eq!(download(&bin, &url, None).await, Ok(None));
         let url = release(&root.join("broken"), "exit 1", new);
-        assert!(download(&bin, &url, "").await.is_err());
+        assert!(download(&bin, &url, None).await.is_err());
         let url = release(&root.join("mixed"), new, &same);
-        assert!(download(&bin, &url, "").await.is_err());
-        assert!(download(&bin, "file:///missing", "").await.is_err());
+        assert!(download(&bin, &url, None).await.is_err());
+        assert!(download(&bin, "file:///missing", None).await.is_err());
         assert!(!bin.join("next").exists());
 
         let url = release(&root.join("new"), new, new);
-        assert_eq!(download(&bin, &url, "").await, Ok(Some("v2".to_string())));
+        assert_eq!(download(&bin, &url, None).await, Ok(Some("v2".to_string())));
         install(&bin).await.unwrap();
         assert!(bin.join("next/agent").exists());
 
         let commit = "0123456789abcdef";
-        assert!(download(&bin, &url, commit).await.is_err());
+        assert!(download(&bin, &url, Some(commit)).await.is_err());
         fs::create_dir_all(root.join("new/download")).unwrap();
         fs::rename(
             root.join("new/latest/download"),
             root.join("new/download/build-0123456789ab"),
         )
         .unwrap();
-        let found = download(&bin, &url, commit).await;
+        let found = download(&bin, &url, Some(commit)).await;
         assert_eq!(found, Ok(Some("v2".to_string())));
-        for invalid in ["abc", "../../../../other", "main-branch"] {
-            assert!(release_path(invalid).await.is_err());
+        for invalid in ["", "abc", "../../../../other", "main-branch"] {
+            assert!(release_path(Some(invalid)).await.is_err());
         }
         fs::remove_dir_all(root).unwrap();
     }

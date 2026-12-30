@@ -52,7 +52,6 @@ pub async fn run(
             }
         }
         NodeCommands::Update { node: name, commit } => {
-            let commit = commit.unwrap_or_default();
             let mut nodes = nodes(client).await?;
             if let Some(name) = name {
                 nodes.retain(|n| n.hostname == name || n.node_id == name);
@@ -64,7 +63,7 @@ pub async fn run(
             }
             let mut skipped = false;
             for node in nodes {
-                skipped |= !update(&node, token, &commit).await?;
+                skipped |= !update(&node, token, commit.as_deref()).await?;
             }
             if skipped {
                 std::process::exit(1);
@@ -86,7 +85,7 @@ pub async fn run(
 }
 
 /// Returns false if the node did not start the update
-async fn update(node: &NodeInfo, token: &AddToken, commit: &str) -> Result<bool, Error> {
+async fn update(node: &NodeInfo, token: &AddToken, commit: Option<&str>) -> Result<bool, Error> {
     let name = &node.hostname;
     let mut client = connect(node, token)?;
     if ping(&mut client).await.is_none() {
@@ -95,7 +94,7 @@ async fn update(node: &NodeInfo, token: &AddToken, commit: &str) -> Result<bool,
     }
     println!("{}: downloading...", name);
     let request = UpdateNodeRequest {
-        commit: commit.to_string(),
+        commit: commit.map(String::from),
     };
     let version = match client.update_node(request).await {
         Ok(response) => response.into_inner().version,
@@ -108,10 +107,10 @@ async fn update(node: &NodeInfo, token: &AddToken, commit: &str) -> Result<bool,
             return Ok(false);
         }
     };
-    if version.is_empty() {
+    let Some(version) = version else {
         println!("{}: already has this version", name);
         return Ok(true);
-    }
+    };
 
     println!("{}: restarting with version {}...", name, version);
     let start = Instant::now();

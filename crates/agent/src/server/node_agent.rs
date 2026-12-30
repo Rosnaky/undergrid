@@ -480,11 +480,11 @@ impl NodeAgent for NodeAgentService {
             .try_lock()
             .map_err(|_| Status::unavailable("it is already updating"))?;
         let commit = request.into_inner().commit;
-        let Some(version) = update::download(&bin, &update::releases(), &commit)
+        let Some(version) = update::download(&bin, &update::releases(), commit.as_deref())
             .await
             .map_err(Status::internal)?
         else {
-            return Ok(Response::new(UpdateNodeResponse::default()));
+            return Ok(Response::new(UpdateNodeResponse { version: None }));
         };
 
         // A restart must not interrupt copying data
@@ -511,7 +511,9 @@ impl NodeAgent for NodeAgentService {
             tokio::time::sleep(Duration::from_secs(1)).await;
             std::process::exit(0);
         });
-        Ok(Response::new(UpdateNodeResponse { version }))
+        Ok(Response::new(UpdateNodeResponse {
+            version: Some(version),
+        }))
     }
 
     async fn dispatch_task(
