@@ -48,7 +48,11 @@ async fn join_all(client_pool: &ClientPool, addrs: Vec<String>, state: &Arc<RwLo
 pub async fn rejoin(state: &Arc<RwLock<NodeState>>, client_pool: &ClientPool) {
     let addrs = {
         let s = state.read().await;
-        s.raft.peers.iter().map(raft::Peer::addr).collect()
+        let peers = s.raft.peers.iter();
+        peers
+            .filter(|p| s.can_reach(&p.ip_address))
+            .map(raft::Peer::addr)
+            .collect()
     };
     join_all(client_pool, addrs, state).await;
 }
@@ -149,8 +153,7 @@ pub fn discover_peers(state: Arc<RwLock<NodeState>>, client_pool: Arc<ClientPool
                     let dominated = {
                         let s = state.read().await;
 
-                        // Nodes on 127.0.0.1 only connect to each other
-                        if ip.is_loopback() != s.bind_address.starts_with("127.") {
+                        if !s.can_reach(&ip.to_string()) {
                             continue;
                         }
 

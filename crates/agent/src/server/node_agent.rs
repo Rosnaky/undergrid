@@ -192,6 +192,17 @@ impl NodeAgent for NodeAgentService {
 
         let (existing_peers, peer_list) = {
             let mut state = self.state.write().await;
+            if !state.can_reach(&node_info.ip_address) {
+                tracing::warn!(
+                    hostname = %node_info.hostname,
+                    "Refused a node that is only reachable at {}, is Tailscale running there?",
+                    node_info.ip_address
+                );
+                return Err(Status::failed_precondition(format!(
+                    "{} cannot be reached from {}",
+                    node_info.ip_address, state.bind_address
+                )));
+            }
             if !state.enter_cluster(&req.cluster_id) {
                 return Ok(Response::new(RegisterResponse {
                     accepted: false,
