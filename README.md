@@ -20,7 +20,7 @@ cd undergrid
 
 This installs what the build needs, like `protobuf-compiler`, builds Undergrid, starts the agent as a service and installs the `undergrid` command. The agent also starts at boot. To update, run `git pull` and `./install.sh` again. It keeps the options of the last install, and running apps are not stopped.
 
-The first machine creates a token in `~/.undergrid/token`. **Copy it to the other machines before you install there**, since requests without it are rejected. Anyone with the token can run containers on all nodes.
+The first machine creates a token in `~/.undergrid/token`. **Copy it to the other machines before you install there**, since requests without it are rejected. [Adding a machine](#adding-a-machine) has all the steps. Anyone with the token can run containers on all nodes.
 
 To use only one machine, or to try it without Tailscale, run `./install.sh --bind 127.0.0.1`.
 
@@ -35,6 +35,47 @@ sudo systemctl disable --now undergrid
 sudo rm /etc/systemd/system/undergrid.service /usr/local/bin/undergrid /usr/local/bin/undergrid-agent
 ```
 This does not stop running apps, so remove those first.
+
+### Adding a machine
+From a fresh Ubuntu, Debian or WSL to a node of your cluster. On WSL, first put `systemd=true` under `[boot]` in `/etc/wsl.conf` and run `wsl --shutdown` in Windows.
+
+**1.** On a machine that is already a node, make sure that others can reach it and show its token. A node that was installed with `--bind 127.0.0.1` needs `./install.sh --port 7070` once to switch to Tailscale.
+```
+tailscale ip -4
+cat ~/.undergrid/token
+```
+
+**2.** On the new machine, install Rust, Docker and Tailscale. With Docker Desktop on WSL, skip the two Docker lines and turn on the WSL integration in its settings.
+```
+sudo apt-get update && sudo apt-get install -y curl git
+curl -sSf https://sh.rustup.rs | sh -s -- -y
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker $USER
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+```
+Sign in to the same tailnet, then log out and in again so that you can use `cargo` and `docker`. In the Tailscale admin console, turn off key expiry for the machine, or it leaves the cluster after 180 days.
+
+**3.** Save the token. Paste it, then press Enter and Ctrl+D.
+```
+mkdir -p ~/.undergrid
+(umask 077 && cat > ~/.undergrid/token)
+```
+
+**4.** Install Undergrid. Every node has to use the same port.
+```
+git clone https://github.com/Rosnaky/undergrid.git
+cd undergrid
+./install.sh
+```
+
+**5.** Check that it joined. The log should say `Joined node` within a minute, and `app status` should list the same apps as on the other machines.
+```
+journalctl -u undergrid | grep "Joined node"
+undergrid --node http://$(tailscale ip -4):7070 app status
+```
+
+If it did not join, check that both machines are online in `tailscale status`, and that the token and the port are the same. New tasks and apps can now be placed on the machine, and apps that keep failing can move there. Turn off automatic sleep if it should run apps.
 
 ### Network
 The node listens only on the machine's Tailscale address, so it is not reachable from the local network or the internet. Every 10 seconds it looks for agents on the other online machines of the tailnet, on the same port.
@@ -52,7 +93,7 @@ cpu_cores = 1.0
 memory_bytes = 1073741824
 disk_bytes = 5368709120
 gpu = false
-files = ["deploy/backup.sh", "config"]
+files = ["deploy/backup.sh", "deploy/funnel.json", "config"]
 ```
 
 `files` lists the files and folders that the containers mount. They are sent to the node together with `docker-compose.yml` and `.env`, encrypted with the cluster token. Keep data in named volumes, other folders of the machine cannot be mounted. Images have to be in a registry, nodes do not build them.
@@ -71,26 +112,25 @@ If an app does not recover within 10 minutes, it moves to another node with enou
 ### Switching an existing app to Undergrid
 This is how [Pineventory](https://github.com/Rosnaky/pineventory) moves from plain `docker compose` to Undergrid on the same machine. Do it while this is the only node, so that the app is placed here.
 
-**1.** Copy the app to a new folder. The old one stays as it is, in case you want to go back.
+**1.** Get a second copy of the app with your settings. The old one stays as it is, in case you want to go back.
 ```
-mkdir -p ~/pineventory-undergrid/config
+git clone https://github.com/Rosnaky/pineventory.git ~/pineventory-undergrid
 cd ~/pineventory-undergrid
-cp ~/pineventory/docker-compose.yml ~/pineventory/.env .
-cp -r ~/pineventory/deploy .
-cp -r ~/pineventory/config/. config/
+cp ~/pineventory/.env .
+mkdir -p config && cp -r ~/pineventory/config/. config/
 ```
 
-**2.** Add the `undergrid.toml` from above. In `docker-compose.yml`, change folders with data to named volumes and remove services you do not use, like a tunnel without a token. They would keep crashing, and the app would count as broken.
-```
-sed -i 's|- ./backups:/backups|- backups:/backups|' docker-compose.yml
-echo "  backups:" >> docker-compose.yml
-sed -i '/^  cloudflared:/,/^$/d' docker-compose.yml    # only without Cloudflare
-```
+**2.** Add a `TS_AUTHKEY` to the new `.env`, as described in the README of Pineventory. Another app needs its own `undergrid.toml`, named volumes instead of folders with data, and no services that keep crashing, since the app would count as broken.
 
 **3.** Stop the old app and everything that starts it again. Do not add `-v` to `down`, it deletes the database.
 ```
 sudo systemctl disable --now pineventory-update.timer
 cd ~/pineventory && docker compose down
+```
+If Tailscale Funnel runs on the machine itself, turn it off and give the machine another name, so that the app can take over the address.
+```
+sudo tailscale funnel reset
+sudo tailscale set --hostname=<new name>
 ```
 
 **4.** Copy the database before the first start. Otherwise the bot starts with an empty one, creates a new Google Sheet and announces it on Discord. The names contain the port of the node and the `id` of the app.
