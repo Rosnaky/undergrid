@@ -5,13 +5,26 @@ use std::{
     sync::Arc,
 };
 
-use mesh::undergrid::{AppReport, JobSnapshot, NodeInfo, ReplicateJobsRequest, ResourceSnapshot};
+use mesh::undergrid::{
+    AppReport, CopySource, JobSnapshot, NodeCopies, NodeInfo, ReplicateJobsRequest,
+    ResourceSnapshot,
+};
 use raft::{DataVersion, RaftNode, Role};
 use runtime::job::Job;
 use scheduler::NodeResources;
 use tokio::{sync::Mutex, time::Instant};
 
-use crate::{node::storage::Storage, orchestrator::Orchestrator, system::SystemSnapshot};
+use crate::{
+    apps::copies, config::DEFAULT_COPY_SPACE_GB, node::storage::Storage,
+    orchestrator::Orchestrator, system::SystemSnapshot,
+};
+
+/// Copies of apps on each node, only up to date on the leader
+#[derive(Default)]
+pub struct ClusterCopies {
+    pub term: u64,
+    pub nodes: HashMap<String, NodeCopies>,
+}
 
 pub struct NodeState {
     pub hostname: String,
@@ -23,6 +36,9 @@ pub struct NodeState {
     pub running_tasks: Vec<String>,
     pub app_reports: HashMap<String, AppReport>, // app_id -> latest report
     app_locks: HashMap<String, Arc<Mutex<()>>>,
+    pub copies: ClusterCopies,
+    pub copy_errors: HashMap<String, String>, // app_id -> why there is no new copy
+    pub copy_limit: u64,
     pub moving_apps: HashSet<String>, // being moved away from a node they fail on
     pub refused_moves: HashMap<(String, String), std::time::Instant>, // app_id and node_id
     pub synced: bool,                 // has the leader's jobs and apps
@@ -53,6 +69,9 @@ impl NodeState {
             running_tasks: Vec::new(),
             app_reports: HashMap::new(),
             app_locks: HashMap::new(),
+            copies: ClusterCopies::default(),
+            copy_errors: HashMap::new(),
+            copy_limit: DEFAULT_COPY_SPACE_GB * 1_000_000_000,
             moving_apps: HashSet::new(),
             refused_moves: HashMap::new(),
             synced: false,
@@ -86,6 +105,40 @@ impl NodeState {
 
     pub fn apps_dir(&self) -> PathBuf {
         self.data_dir.join(format!("apps-{}", self.port))
+    }
+
+    pub fn copies_dir(&self) -> PathBuf {
+        self.data_dir.join(format!("copies-{}", self.port))
+    }
+
+    /// None if the node is not in the cluster
+    pub fn hostname_and_addr(&self, node_id: &str) -> Option<(String, String)> {
+        if node_id == self.raft.node_id {
+            let addr = format!("http://{}:{}", self.bind_address, self.port);
+            return Some((self.hostname.clone(), addr));
+        }
+        let peer = self.raft.peers.iter().find(|p| p.node_id == node_id)?;
+        Some((peer.hostname.clone(), peer.addr()))
+    }
+
+    /// Copies on online nodes, as far as they have told this leader
+    pub fn copy_sources(&self) -> Vec<CopySource> {
+        let own_id = &self.raft.node_id;
+        let own = (own_id, copies::list(&self.copies_dir()));
+        let others = self.copies.nodes.iter();
+        others
+            .filter(|(id, _)| self.copies.term == self.raft.term && *id != own_id)
+            .map(|(id, node)| (id, node.copies.clone()))
+            .chain([own])
+            .filter_map(|(id, copies)| Some((self.hostname_and_addr(id)?, copies)))
+            .flat_map(|((hostname, address), copies)| {
+                copies.into_iter().map(move |copy| CopySource {
+                    copy: Some(copy),
+                    hostname: hostname.clone(),
+                    address: address.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Nodes with jobs of another cluster must not join, one side would lose them

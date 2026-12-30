@@ -3306,3 +3306,247 @@ async fn nodes_with_jobs_of_different_clusters_do_not_join() {
     shutdown_node(b);
     shutdown_node(new);
 }
+
+// Needs Docker
+#[tokio::test]
+async fn app_comes_back_from_a_copy() {
+    use mesh::undergrid::{
+        App, CopySource, DeployAppRequest, ForgetAppRequest, ForgetNodeRequest, GetAppsRequest,
+        RemoveAppRequest, RestoreAppRequest,
+    };
+
+    let mut nodes = vec![
+        start_node("A", allocate_port()).await,
+        start_node("B", allocate_port()).await,
+    ];
+    wire_peers(&[&nodes[0], &nodes[1]]).await;
+    let pool = ClientPool::new(test_token());
+    let mut tasks = vec![];
+    let mut dirs = vec![];
+    for node in &nodes {
+        let dir = temp_dir();
+        node.state.write().await.load(&dir).unwrap();
+        dirs.push(dir);
+        set_fake_resources(&node.state).await;
+        let (state, tick_pool) = (node.state.clone(), pool.clone());
+        let ticks = tokio::spawn(async move {
+            loop {
+                agent::node::runner::handle_raft_tick(&state, &tick_pool).await;
+                agent::node::runner::handle_orchestrator_tick(&state, &tick_pool).await;
+                sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let apps = tokio::spawn(agent::apps::run_apps(node.state.clone(), test_token()));
+        let service = NodeAgentService::new(node.state.clone(), pool.clone());
+        tasks.push([ticks, apps, tokio::spawn(service.run_restores())]);
+    }
+    sleep(Duration::from_millis(3000)).await;
+
+    let compose = "
+services:
+  once:
+    image: alpine:3
+    command: ['true']
+  web:
+    image: alpine:3
+    init: true
+    command: [sleep, '1000']
+    restart: always
+    volumes: ['data:/data']
+volumes: {data: {}}
+";
+    let app = App {
+        id: "test".to_string(),
+        cpu_cores: 0.1,
+        memory_bytes: 1000,
+        disk_bytes: 1000,
+        bundle: make_bundle("test", compose),
+        ..Default::default()
+    };
+    let ports = [nodes[0].port, nodes[1].port];
+    let addr = |i: usize| format!("http://127.0.0.1:{}", ports[i]);
+    let volume = |i: usize| format!("undergrid-{}-test_data", ports[i]);
+    let web = |i: usize, state: &str| {
+        let output = std::process::Command::new("docker")
+            .args(["ps", "-q", "--filter"])
+            .arg(format!("name=undergrid-{}-test-web", ports[i]))
+            .args(["--filter", &format!("status={}", state)])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let wait_until = async |done: &dyn Fn() -> bool| {
+        for _ in 0..300 {
+            if done() {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        panic!("Timed out");
+    };
+    let deploy = DeployAppRequest { app: Some(app) };
+    let mut client = pool.get(&addr(0)).await.unwrap();
+    let deployed = client.deploy_app(deploy.clone()).await.unwrap();
+    assert_eq!(deployed.into_inner().error, "");
+    wait_until(&|| !web(0, "running").is_empty() || !web(1, "running").is_empty()).await;
+    let old = web(0, "running").is_empty() as usize;
+    let new = 1 - old;
+    let service = |i: usize| NodeAgentService::new(nodes[i].state.clone(), pool.clone());
+    let copies = |sources: Vec<CopySource>| -> Vec<_> {
+        sources.into_iter().filter_map(|s| s.copy).collect()
+    };
+
+    // Both nodes get a copy, and the app keeps running
+    in_volume(&volume(old), "chown 70:80 . && echo one > file");
+    let container = web(old, "running");
+    for _ in 0..100 {
+        // The app counts as started a bit later
+        let mut attempts = Default::default();
+        service(old)
+            .copy_own_apps(&mut attempts, Duration::ZERO)
+            .await;
+        if !attempts.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let errors = nodes[old].state.read().await.copy_errors.clone();
+    assert!(errors.is_empty(), "{:?}", errors);
+    service(new).share_copies().await;
+    let known = client
+        .get_apps(GetAppsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let shared = copies(known.copies);
+    assert_eq!(shared.len(), 2);
+    assert_eq!(shared[0], shared[1]);
+    assert_eq!(web(old, "running"), container);
+
+    // The agent could stop while the app is paused
+    std::process::Command::new("docker")
+        .args(["pause", &container])
+        .output()
+        .unwrap();
+    wait_until(&|| web(old, "paused").is_empty() && web(old, "running") == container).await;
+
+    // An app is only recovered if its node is gone
+    let recover = RestoreAppRequest {
+        app_id: "test".to_string(),
+        created_ms: 0,
+        app: None,
+    };
+    let mut client = pool.get(&addr(new)).await.unwrap();
+    assert!(client.restore_app(recover.clone()).await.is_err());
+    for task in &tasks[old] {
+        task.abort();
+    }
+    nodes[old].shutdown_tx.take().unwrap().send(()).unwrap();
+    sleep(Duration::from_millis(500)).await;
+    let forget = ForgetNodeRequest {
+        node: nodes[old].node_id.clone(),
+    };
+    let forgotten = client.forget_node(forget).await.unwrap().into_inner();
+    assert_eq!(forgotten.error, "");
+    let mut error = String::new();
+    for _ in 0..50 {
+        // It has to become the leader first
+        error = match client.restore_app(recover.clone()).await {
+            Ok(response) => response.into_inner().error,
+            Err(e) => e.message().to_string(),
+        };
+        if error.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(error, "");
+    wait_until(&|| !web(new, "running").is_empty()).await;
+    let content = "stat -c '%u:%g' . && cat file";
+    assert_eq!(in_volume(&volume(new), content), "70:80\none\n");
+
+    // Removing it makes a last copy, which can be started again
+    in_volume(&volume(new), "echo two > file");
+    let remove = RemoveAppRequest {
+        app_id: "test".to_string(),
+        keep_volumes: false,
+    };
+    for _ in 0..50 {
+        if client.remove_app(remove.clone()).await.is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!has_volume(&volume(new)));
+    assert!(web(new, "running").is_empty());
+    let known = client
+        .get_apps(GetAppsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(known.apps.is_empty());
+    let created_ms = copies(known.copies)[0].created_ms;
+    let restore = RestoreAppRequest {
+        created_ms,
+        ..recover
+    };
+    let restored = client.restore_app(restore).await.unwrap();
+    assert_eq!(restored.into_inner().error, "");
+    let known = client
+        .get_apps(GetAppsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let report = known.apps[0].report.clone().unwrap_or_default();
+    assert!(report.services.is_empty(), "Report of the removed app");
+    wait_until(&|| !web(new, "running").is_empty()).await;
+    assert_eq!(in_volume(&volume(new), content), "70:80\ntwo\n");
+
+    // Only copies of a removed app can be deleted
+    let forget = ForgetAppRequest {
+        app_id: "test".to_string(),
+        created_ms,
+    };
+    assert!(client.forget_app(forget.clone()).await.is_err());
+    for _ in 0..50 {
+        if client.remove_app(remove.clone()).await.is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    // A new app with the same name starts empty and leaves the copy alone
+    let deployed = client.deploy_app(deploy).await.unwrap();
+    assert_eq!(deployed.into_inner().error, "");
+    wait_until(&|| !web(new, "running").is_empty()).await;
+    assert_eq!(in_volume(&volume(new), "ls -A"), "");
+    client.forget_app(forget).await.unwrap();
+    let known = client
+        .get_apps(GetAppsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        copies(known.copies)
+            .iter()
+            .all(|c| c.created_ms != created_ms)
+    );
+
+    for task in tasks.iter().flatten() {
+        task.abort();
+    }
+    for i in [old, new] {
+        let project = format!("undergrid-{}-test", ports[i]);
+        std::process::Command::new("docker")
+            .args(["compose", "-p", &project, "down", "-v", "-t", "0"])
+            .output()
+            .unwrap();
+        std::process::Command::new("docker")
+            .args(["volume", "rm", &volume(i)])
+            .output()
+            .unwrap();
+    }
+    for dir in dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

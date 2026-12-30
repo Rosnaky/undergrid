@@ -1,4 +1,5 @@
 mod compose;
+pub mod copies;
 pub mod data;
 
 use std::{
@@ -155,6 +156,19 @@ fn compose(root: &Path, port: u16, id: &str) -> Compose {
 /// Contains the running deployment, exists as long as there may be containers
 fn marker(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{}.deployed", id))
+}
+
+/// Contains the ID of the last restore that is complete
+fn restored_marker(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{}.restored", id))
+}
+
+/// Whether the data of an app still has to be brought back from a copy
+pub fn needs_restore(root: &Path, app: &App) -> bool {
+    app.restore.is_some_and(|r| {
+        let done = fs::read_to_string(restored_marker(root, &app.id));
+        done.ok() != Some(r.id.to_string())
+    })
 }
 
 fn local_apps(root: &Path) -> Vec<String> {
@@ -336,9 +350,17 @@ async fn update(
         return Ok(vec![].into());
     };
 
+    if needs_restore(root, app) {
+        return Ok(vec![].into());
+    }
     AppData::new(root, port, id).claim_spare(app).await?;
 
-    let services = compose.services().await?;
+    let mut services = compose.services().await?;
+    if services.iter().any(|s| s.state == "paused") {
+        // The agent stopped while it copied the app
+        compose.unpause().await?;
+        services = compose.services().await?;
+    }
     if !app.running {
         if services
             .iter()

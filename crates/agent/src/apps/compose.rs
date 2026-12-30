@@ -88,6 +88,14 @@ impl Compose {
         self.without_config(&["stop"]).await.map(|_| ())
     }
 
+    pub async fn pause(&self) -> Result<(), String> {
+        self.without_config(&["pause"]).await.map(|_| ())
+    }
+
+    pub async fn unpause(&self) -> Result<(), String> {
+        self.without_config(&["unpause"]).await.map(|_| ())
+    }
+
     /// Remove the containers but keep the volumes
     pub async fn down(&self) -> Result<(), String> {
         self.without_config(&["down", "--remove-orphans"])

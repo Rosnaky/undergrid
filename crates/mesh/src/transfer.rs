@@ -1,11 +1,12 @@
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+pub use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc::Sender,
 };
-use tonic::Streaming;
+use tokio_stream::{Stream, StreamExt};
+use tonic::Status;
 
 use crate::undergrid::{VolumeData, volume_data::Part};
 
@@ -49,10 +50,13 @@ pub async fn send<T>(
     }
 }
 
-pub async fn next_part(stream: &mut Streaming<VolumeData>) -> Result<Part, String> {
-    tokio::time::timeout(TIMEOUT, stream.message())
+pub async fn next_part(
+    stream: &mut (impl Stream<Item = Result<VolumeData, Status>> + Unpin),
+) -> Result<Part, String> {
+    tokio::time::timeout(TIMEOUT, stream.next())
         .await
         .map_err(|_| "The other side stopped sending".to_string())?
+        .transpose()
         .map_err(|e| e.message().to_string())?
         .and_then(|message| message.part)
         .ok_or_else(|| "The transfer is incomplete".to_string())
@@ -60,7 +64,7 @@ pub async fn next_part(stream: &mut Streaming<VolumeData>) -> Result<Part, Strin
 
 /// Write one tar file and check its hash
 pub async fn receive(
-    stream: &mut Streaming<VolumeData>,
+    stream: &mut (impl Stream<Item = Result<VolumeData, Status>> + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(), String> {
     let mut hash = Sha256::new();

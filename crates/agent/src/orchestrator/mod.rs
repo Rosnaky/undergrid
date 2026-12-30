@@ -39,7 +39,7 @@ pub fn task_key(job_id: &str, task_id: &str) -> String {
 /// Try a node again after this time
 const FAILED_NODE_MS: u64 = 24 * 60 * 60 * 1000;
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.unwrap_or_default().as_millis() as u64
 }
@@ -243,15 +243,16 @@ impl Orchestrator {
         } else if app.bundle.len() > MAX_BUNDLE_BYTES {
             "The files of an app must be smaller than 1 MiB"
         } else {
-            let (node_id, created_ms) = match self.apps.get(&app.id) {
-                Some(old) => (old.node_id.clone(), old.created_ms),
-                None => (String::new(), now_ms()),
+            let (node_id, created_ms, restore) = match self.apps.get(&app.id) {
+                Some(old) => (old.node_id.clone(), old.created_ms, old.restore),
+                None => (String::new(), now_ms(), None),
             };
             self.apps.insert(
                 app.id.clone(),
                 App {
                     node_id,
                     created_ms,
+                    restore,
                     running: true,
                     ..app
                 },
@@ -292,6 +293,35 @@ impl Orchestrator {
         };
         app.failed_nodes.remove(&req.to_node_id);
         app.node_id = req.to_node_id.clone();
+        // The new node got newer data
+        app.restore = None;
+        Ok(())
+    }
+
+    /// Give an app to a node that brings back its data from a copy.
+    /// `old_node` is the node it is lost on, and earlier `choices` are preferred
+    pub fn bring_back(
+        &mut self,
+        mut app: App,
+        old_node: Option<String>,
+        choices: [&[NodeResources]; 2],
+    ) -> Result<(), OrchestratorError> {
+        let current = self.apps.get(&app.id).map(|a| a.node_id.clone());
+        if current != old_node {
+            return Err(OrchestratorError::ValidationError(
+                "The app changed meanwhile, try again".to_string(),
+            ));
+        }
+        let find = |nodes: &[NodeResources]| {
+            let (assignments, _) = self.scheduler.schedule(&[&app_spec(&app)], nodes).ok()?;
+            assignments.into_iter().next().map(|a| a.node_id)
+        };
+        app.node_id = choices.into_iter().find_map(find).ok_or_else(|| {
+            OrchestratorError::ValidationError(
+                "No online node has enough free CPU, memory, disk or a GPU".to_string(),
+            )
+        })?;
+        self.apps.insert(app.id.clone(), app);
         Ok(())
     }
 

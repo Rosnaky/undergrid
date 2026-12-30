@@ -119,7 +119,7 @@ undergrid --node http://<NODE_IP>:7070 app status
 undergrid --node http://<NODE_IP>:7070 app logs <app> [service]
 ```
 
-Deploy again to update an app. This also pulls new images. `app stop`, `app start` and `app remove` do what they say, and the volumes stay on the node. An app also stays on its node when that node goes offline, since its data is there.
+Deploy again to update an app. This also pulls new images. `app stop` and `app start` keep everything in place. An app also stays on its node when that node goes offline, until you [recover it](#copies-of-apps).
 
 A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
 
@@ -165,7 +165,7 @@ undergrid --node http://<NODE_IP>:7070 app deploy ~/pineventory-undergrid
 undergrid --node http://<NODE_IP>:7070 app status
 ```
 
-To go back, run `app remove` and start the old folder with `docker compose up -d`. Changes made in between are only in the new volume.
+To go back, run `app remove --keep-volumes` and start the old folder with `docker compose up -d`. Changes made in between are only in the new volume.
 
 ### Moving data
 Copy files into a volume, copy a volume to your machine, or move an app with all of its volumes to another node. The app stops while its data is copied and starts again afterwards.
@@ -184,6 +184,26 @@ undergrid --node http://<NODE_IP>:7070 app push <app> <volume> db.tar --replace
 ```
 
 If a move fails, the app starts again where it was. The new node needs free space for the volumes, and for its older copy if it still has one. After a move the old volumes are kept for at least 10 minutes and deleted once the app is healthy on its new node.
+
+### Copies of apps
+Every 15 minutes a node copies the volumes of its apps, and every other node with room downloads the newest copy. The containers are paused while the volumes are read, which took about 6 seconds for 300 MB in a test. Each node keeps one copy of an app and replaces it with the next one. `app status` shows where the copies are and how old they are.
+
+A node uses at most 10 GB for copies. Change `backup_space_gb` in its `~/.undergrid/config-<PORT>.toml` and restart the agent. If the space runs out, apps with the most copies give up one first, and the only copy of an app is never deleted to make room.
+
+If the node of an app is gone, start the app from its newest copy on another node. **Turn the old machine off first**, or the app runs twice. Changes since the copy are lost.
+```
+undergrid --node http://<NODE_IP>:7070 app recover <app>
+```
+With 2 nodes, run `node remove` for the old one before that, as described [below](#when-a-machine-fails). If the old machine comes back, it stops the app but keeps its old volumes until you delete them with `docker volume rm`.
+
+`app remove` makes a last copy and deletes the volumes. With `--keep-volumes` they stay on the node instead. Start a removed app again with its old settings and data, or with new settings from a folder
+```
+undergrid --node http://<NODE_IP>:7070 app start <app>
+undergrid --node http://<NODE_IP>:7070 app deploy path/to/folder --data last
+```
+`--data fresh` starts empty and keeps the old copy, which is then called something like `pineventory@2026-12-30` in `app status`. Copies of removed apps use space until you delete them with `app forget <app>`.
+
+Copies are not encrypted, so everyone with access to a node can read the data of all apps. After a change of the cluster token, removed apps can only be started with `app deploy --data last`.
 
 ## Submitting a job
 A job is a TOML file listing Docker tasks and what each one needs. Tasks with `depends_on` wait for their dependencies to finish; everything else runs in parallel across the cluster.
@@ -230,7 +250,7 @@ undergrid --node http://<NODE_IP>:7070 status <job_id>
 ```
 
 ## When a machine fails
-A task whose node disappears is started again on another node, so tasks should be safe to run twice. An app waits until its node is back, because its data is there. There are no automatic copies of volumes yet, so keep your own backups, for example with `app pull`.
+A task whose node disappears is started again on another node, so tasks should be safe to run twice. An app waits until its node is back, or until you [recover it](#copies-of-apps) from a copy.
 
 The cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes none. Nodes remember each other after a restart. If a machine is gone for good, tell one of the others
 ```

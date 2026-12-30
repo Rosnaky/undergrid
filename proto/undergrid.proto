@@ -287,6 +287,14 @@ message App {
     uint64 created_ms = 9;
     // Nodes it kept failing on, with the time in ms
     map<string, uint64> failed_nodes = 10;
+    // Its node has to bring back this copy before the first start
+    Restore restore = 11;
+}
+
+message Restore {
+    // Unique for each time an app is brought back
+    uint64 id = 1;
+    uint64 taken_ms = 2;
 }
 
 message ServiceReport {
@@ -340,6 +348,10 @@ message AppStatus {
 
 message GetAppsResponse {
     repeated AppStatus apps = 1;
+    // Of all online nodes, also of removed apps
+    repeated CopySource copies = 2;
+    // Why an app has no new copy
+    map<string, string> copy_errors = 3;
 }
 
 message GetAppLogsRequest {
@@ -373,6 +385,66 @@ message VolumeData {
         // All volumes of a moving app were sent
         bool complete = 5;
     }
+}
+
+// App copies
+
+message CopyInfo {
+    string app_id = 1;
+    uint64 created_ms = 2;
+    uint64 taken_ms = 3;
+    uint64 bytes = 4;
+}
+
+message CopySource {
+    CopyInfo copy = 1;
+    string hostname = 2;
+    string address = 3;
+}
+
+message NodeCopies {
+    repeated CopyInfo copies = 1;
+    uint64 limit_bytes = 2;
+    map<string, string> errors = 3;
+}
+
+message NextCopyRequest {
+    string node_id = 1;
+    NodeCopies copies = 2;
+    // Just taken by this node, which needs room for it
+    CopyInfo pending = 3;
+}
+
+message NextCopyResponse {
+    // Nothing to do, or no room for the pending copy, if empty
+    oneof order {
+        CopyInfo delete = 1;
+        CopySource fetch = 2;
+        CopyInfo keep = 3;
+    }
+}
+
+message DeleteCopyResponse {}
+
+message RemoveAppRequest {
+    string app_id = 1;
+    // Instead of making a last copy
+    bool keep_volumes = 2;
+}
+
+message RemoveAppResponse {}
+
+message RestoreAppRequest {
+    string app_id = 1;
+    // Of the removed app, or 0 to recover an app whose node is gone
+    uint64 created_ms = 2;
+    // Replaces the settings in the copy
+    App app = 3;
+}
+
+message ForgetAppRequest {
+    string app_id = 1;
+    uint64 created_ms = 2;
 }
 
 message PushVolumeResponse {}
@@ -441,4 +513,11 @@ service NodeAgent {
     // Between nodes during a move
     rpc ReceiveApp (stream VolumeData) returns (stream ReceiveAppResponse);
     rpc AssignApp (AssignAppRequest) returns (AssignAppResponse);
+    rpc RemoveApp (RemoveAppRequest) returns (RemoveAppResponse);
+    rpc RestoreApp (RestoreAppRequest) returns (ChangeAppResponse);
+    rpc ForgetApp (ForgetAppRequest) returns (ChangeAppResponse);
+    // Between nodes to share copies
+    rpc NextCopy (NextCopyRequest) returns (NextCopyResponse);
+    rpc FetchCopy (CopyInfo) returns (stream VolumeData);
+    rpc DeleteCopy (CopyInfo) returns (DeleteCopyResponse);
 }
