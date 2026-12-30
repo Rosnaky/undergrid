@@ -374,9 +374,7 @@ fn load(dir: &Path, token: &Token) -> Result<App, Error> {
         memory_bytes: def.memory_bytes,
         disk_bytes: def.disk_bytes,
         gpu: def.gpu,
-        node_id: String::new(),
-        running: true,
-        created_ms: 0,
+        ..Default::default()
     })
 }
 
@@ -412,6 +410,12 @@ fn describe(status: &AppStatus) -> String {
             "  {}: {}{}{}\n",
             service.name, service.state, detail, restarts
         );
+    }
+    if !app.failed_nodes.is_empty() {
+        text += "  It kept failing on another node before\n";
+    }
+    if report.failing {
+        text += "  Restarting does not help, check the logs\n";
     }
     if !report.error.is_empty() {
         text += &format!("  Problem: {}\n", report.error.replace('\n', "\n    "));

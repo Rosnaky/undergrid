@@ -2981,7 +2981,7 @@ volumes: {data: {}}
         app_id: "test".to_string(),
         hostname: nodes[new].node_id.clone(),
     };
-    let refused = node.move_app(request.clone()).await.unwrap_err();
+    let refused = node.move_app(request).await.unwrap_err();
     assert!(refused.message().contains("older data"), "{}", refused);
     assert_eq!(place().await.node_id, nodes[old].node_id);
     std::process::Command::new("docker")
@@ -2989,7 +2989,24 @@ volumes: {data: {}}
         .output()
         .unwrap();
 
-    node.move_app(request).await.unwrap();
+    // It moves by itself if it does not recover
+    for node in &nodes {
+        let report = mesh::undergrid::AppReport {
+            app_id: "test".to_string(),
+            node_id: nodes[old].node_id.clone(),
+            failing: true,
+            ..Default::default()
+        };
+        let mut s = node.state.write().await;
+        s.app_reports.insert("test".to_string(), report);
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while place().await.node_id == nodes[old].node_id && Instant::now() < deadline {
+        sleep(Duration::from_millis(100)).await;
+    }
+    let moved = place().await;
+    assert_eq!(moved.node_id, nodes[new].node_id);
+    assert!(moved.failed_nodes.contains_key(&nodes[old].node_id));
     assert_eq!(in_volume(&volume(new), files), expected);
     wait_until(&|| is_deployed(new) && !marker(old, "deployed").exists()).await;
     assert!(!marker(new, "spare").exists());
@@ -3151,10 +3168,9 @@ async fn app_is_not_assigned_to_a_node_that_left() {
         drop(s);
         let error = client.assign_app(request.clone()).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert_eq!(
-            node.state.read().await.orchestrator.apps["test"].node_id,
-            "A"
-        );
+        let s = node.state.read().await;
+        assert_eq!(s.orchestrator.apps["test"].node_id, "A");
+        assert!(s.orchestrator.apps["test"].failed_nodes.is_empty());
     }
     shutdown_node(node);
 }

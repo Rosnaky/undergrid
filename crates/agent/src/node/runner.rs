@@ -1,6 +1,9 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use mesh::undergrid::AppendEntriesRequest;
+use mesh::undergrid::{App, AppendEntriesRequest, MoveAppRequest};
 use raft::{RaftMessage, Role};
 use runtime::task::TaskSpec;
 use tokio::sync::RwLock;
@@ -13,6 +16,9 @@ use crate::{
     defines::{OFFLINE_TIMEOUT_MS, QUORUM_TIMEOUT_MS},
     node::state::NodeState,
 };
+
+/// Wait before asking a node again that could not take an app, since each try can stop it
+const REFUSED_MOVE_DELAY: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
     let role = {
@@ -215,6 +221,56 @@ async fn send_jobs_to_followers(state: &Arc<RwLock<NodeState>>, pool: &ClientPoo
     }
 }
 
+/// Move apps that do not recover to another node, together with their data
+fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, pool: &ClientPool) {
+    s.refused_moves
+        .retain(|_, at| at.elapsed() < REFUSED_MOVE_DELAY);
+    let failing: Vec<App> = s
+        .orchestrator
+        .apps
+        .values()
+        .filter(|app| {
+            app.running && !s.moving_apps.contains(&app.id) && s.is_failing(&app.id, &app.node_id)
+        })
+        .cloned()
+        .collect();
+    for app in failing {
+        let addr = if app.node_id == s.raft.node_id {
+            Some(format!("http://{}:{}", s.bind_address, s.port))
+        } else {
+            s.raft.get_peer_addr(&app.node_id)
+        };
+        let mut nodes = s.free_resources();
+        nodes.retain(|n| {
+            let key = (app.id.clone(), n.node_id.clone());
+            !s.refused_moves.contains_key(&key)
+        });
+        let (Some(addr), Some(target)) = (addr, s.orchestrator.find_other_node(&app, &nodes))
+        else {
+            continue;
+        };
+        tracing::warn!(app = %app.id, from = %app.node_id, to = %target, "App keeps failing, moving it");
+        s.moving_apps.insert(app.id.clone());
+        let (state, pool) = (Arc::clone(state), pool.clone());
+        tokio::spawn(async move {
+            let request = MoveAppRequest {
+                app_id: app.id.clone(),
+                hostname: target.clone(),
+            };
+            let result = match pool.open(&addr) {
+                Ok(mut node) => node.move_app(request).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let mut s = state.write().await;
+            s.moving_apps.remove(&app.id);
+            if let Err(e) = result {
+                tracing::warn!(app = %app.id, "Could not move app: {}", e);
+                s.refused_moves.insert((app.id, target), Instant::now());
+            }
+        });
+    }
+}
+
 pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
     let to_dispatch: Vec<(String, TaskSpec, String)> = {
         let mut guard = state.write().await;
@@ -273,6 +329,8 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
                 return;
             }
         }
+
+        reschedule_failing_apps(state, s, pool);
 
         all_dispatches
     };

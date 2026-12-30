@@ -851,9 +851,12 @@ impl NodeAgent for NodeAgentService {
         if let Some(mut leader) = self.leader().await? {
             return leader.assign_app(req).await;
         }
-        let is_member = {
+        let (is_member, is_failing) = {
             let s = self.state.read().await;
-            req.to_node_id == s.raft.node_id || s.raft.is_peer_by_node_id(&req.to_node_id)
+            (
+                req.to_node_id == s.raft.node_id || s.raft.is_peer_by_node_id(&req.to_node_id),
+                s.is_failing(&req.app_id, &req.from_node_id),
+            )
         };
         if !is_member {
             // An unconfirmed attempt may have assigned it already
@@ -867,7 +870,14 @@ impl NodeAgent for NodeAgentService {
                 _ => Status::failed_precondition("The other node left the cluster"),
             });
         }
-        match self.commit_apps(|o| o.assign_app(&req)).await? {
+        let assign = |o: &mut Orchestrator| {
+            o.assign_app(&req)?;
+            if is_failing {
+                o.mark_failed(&req.app_id, &req.from_node_id);
+            }
+            Ok(())
+        };
+        match self.commit_apps(assign).await? {
             Ok(true) => Ok(Response::new(AssignAppResponse {})),
             Ok(false) => Err(Status::unavailable("A majority of nodes did not confirm")),
             Err(e) => Err(Status::failed_precondition(e.to_string())),
