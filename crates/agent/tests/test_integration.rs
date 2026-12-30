@@ -2735,24 +2735,27 @@ services:
     assert!(logs.contains("hello"), "{}", logs);
 
     let project = format!("undergrid-{}-test", node.port);
-    let containers = || {
+    let web_container = || {
         let output = std::process::Command::new("docker")
             .args(["ps", "-q", "--filter"])
-            .arg(format!("label=com.docker.compose.project={}", project))
+            .arg(format!("name={}-web", project))
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
     std::process::Command::new("docker")
-        .args(["kill", containers().trim()])
+        .args(["kill", web_container().trim()])
         .output()
         .unwrap();
-    assert!(containers().is_empty());
+    assert!(web_container().is_empty());
     let deadline = Instant::now() + Duration::from_secs(25);
-    while containers().is_empty() && Instant::now() < deadline {
+    while web_container().is_empty() && Instant::now() < deadline {
         sleep(Duration::from_millis(500)).await;
     }
-    assert!(!containers().is_empty(), "Killed service was not restarted");
+    assert!(
+        !web_container().is_empty(),
+        "Killed service was not restarted"
+    );
 
     let change = ChangeAppRequest {
         app_id: "test".to_string(),
@@ -2773,7 +2776,7 @@ services:
         sleep(Duration::from_millis(500)).await;
     }
     assert!(!marker.exists());
-    assert!(containers().is_empty());
+    assert!(web_container().is_empty());
     let apps_left = client.get_apps(GetAppsRequest {}).await.unwrap();
     assert!(apps_left.into_inner().apps.is_empty());
 
