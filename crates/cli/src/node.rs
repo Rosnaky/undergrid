@@ -61,12 +61,8 @@ pub async fn run(
                     _ => return Err("Several nodes have this name, use the node ID".into()),
                 }
             }
-            let mut skipped = false;
             for node in nodes {
-                skipped |= !update(&node, token, commit.as_deref()).await?;
-            }
-            if skipped {
-                std::process::exit(1);
+                update(&node, token, commit.as_deref()).await?;
             }
         }
         NodeCommands::Remove { node } => {
@@ -84,13 +80,12 @@ pub async fn run(
     Ok(())
 }
 
-/// Returns false if the node did not start the update
-async fn update(node: &NodeInfo, token: &AddToken, commit: Option<&str>) -> Result<bool, Error> {
+/// Fails if the node was not updated. It may still be restarting, so the next one has to wait
+async fn update(node: &NodeInfo, token: &AddToken, commit: Option<&str>) -> Result<(), Error> {
     let name = &node.hostname;
     let mut client = connect(node, token)?;
     if ping(&mut client).await.is_none() {
-        eprintln!("{}: offline, skipped", name);
-        return Ok(false);
+        return Err(format!("{}: offline, stopped here", name).into());
     }
     println!("{}: downloading...", name);
     let request = UpdateNodeRequest {
@@ -99,17 +94,15 @@ async fn update(node: &NodeInfo, token: &AddToken, commit: Option<&str>) -> Resu
     let version = match client.update_node(request).await {
         Ok(response) => response.into_inner().version,
         Err(e) if e.code() == Code::Unimplemented => {
-            eprintln!("{}: too old for this, run ./install.sh there once", name);
-            return Ok(false);
+            return Err(format!("{}: too old for this, run ./install.sh there once", name).into());
         }
         Err(e) => {
-            eprintln!("{}: not updated, {}", name, e.message());
-            return Ok(false);
+            return Err(format!("{}: not updated, {}", name, e.message()).into());
         }
     };
     let Some(version) = version else {
         println!("{}: already has this version", name);
-        return Ok(true);
+        return Ok(());
     };
 
     println!("{}: restarting with version {}...", name, version);
@@ -132,7 +125,7 @@ async fn update(node: &NodeInfo, token: &AddToken, commit: Option<&str>) -> Resu
         }
         if p.uptime_secs >= STABLE_SECS {
             println!("{}: updated", name);
-            return Ok(true);
+            return Ok(());
         }
     }
     Err(format!(
