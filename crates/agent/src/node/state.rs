@@ -99,8 +99,12 @@ impl NodeState {
         {
             return Err(io::Error::other(format!(
                 "This node only has the address {}, but its cluster has nodes on other machines like {} ({}). \
-                 Start Tailscale, or use --bind with an address they can reach",
-                self.bind_address, peer.hostname, peer.ip_address
+                 Start Tailscale, or use --bind with an address they can reach. \
+                 If all of them are gone for good, delete {}",
+                self.bind_address,
+                peer.hostname,
+                peer.ip_address,
+                dir.join(format!("raft-{}.json", self.port)).display()
             )));
         }
         if let Some(request) = jobs {

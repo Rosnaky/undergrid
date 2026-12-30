@@ -260,6 +260,7 @@ The cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes no
 ```
 undergrid --node http://<NODE_IP>:7070 node remove <hostname>
 ```
+A node that is left alone and should only use `--bind 127.0.0.1` does not start while it remembers the others. If they are gone for good, delete `raft-<PORT>.json` in its `~/.undergrid` and start it again. Its jobs and apps are kept.
 
 ### Joining two clusters
 Two nodes that both have jobs or apps from before do not join, since one side would lose them. To join anyway, choose the node whose jobs and apps you can lose, stop its agent, delete `jobs-<PORT>.bin` and `raft-<PORT>.json` in its `~/.undergrid`, and start it again. The volumes of its apps are kept.

@@ -3874,8 +3874,14 @@ async fn nodes_without_a_reachable_address_do_not_join() {
     peer.ip_address = "100.64.0.1".to_string();
     c.raft.add_peer(peer);
     c.save().unwrap();
-    assert!(start("127.0.0.1").is_err());
+    let refused = start("127.0.0.1").err().unwrap().to_string();
     assert!(start("100.64.0.3").is_ok());
+
+    // The error names the file to delete if the others are gone for good
+    let file = dir.join("raft-1.json");
+    assert!(refused.contains(&file.display().to_string()), "{}", refused);
+    std::fs::remove_file(file).unwrap();
+    assert!(start("127.0.0.1").is_ok());
 
     std::fs::remove_dir_all(dir).unwrap();
     shutdown_node(a);
