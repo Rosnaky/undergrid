@@ -9,7 +9,7 @@ use agent::{
     config::NodeConfig,
     defines::MAX_MESSAGE_BYTES,
     node::{
-        discovery::{discover_tailnet, poll_tailnet},
+        discovery::{discover_tailnet, poll_tailnet, rejoin},
         runner::{handle_orchestrator_tick, handle_raft_tick},
         state::NodeState,
         tailscale,
@@ -117,6 +117,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let mut s = state.write().await;
         s.last_snapshot = Some(system_snapshot.clone());
+
+        if let Err(e) = s.load(&NodeConfig::dir()?) {
+            tracing::error!("Failed to load the saved state: {}", e);
+            std::process::exit(1);
+        }
     }
 
     let client_pool = Arc::new(ClientPool::new(token.clone()));
@@ -150,6 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let disc_pool = Arc::clone(&client_pool);
 
     // Join existing cluster before starting raft
+    rejoin(&state, &client_pool).await;
     if on_tailnet {
         discover_tailnet(&state, &client_pool).await;
         poll_tailnet(Arc::clone(&state), Arc::clone(&client_pool));

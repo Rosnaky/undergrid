@@ -6,11 +6,12 @@ use std::{
 
 use mesh::undergrid::{
     AddPeerRequest, AddPeerResponse, AppendEntriesRequest, AppendEntriesResponse,
-    DispatchTaskRequest, DispatchTaskResponse, GetJobStatusRequest, GetJobStatusResponse,
-    HeartbeatRequest, HeartbeatResponse, NodeInfo, PingRequest, PingResponse, RegisterRequest,
-    RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest,
-    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, ResourceSnapshot,
-    SubmitJobRequest, SubmitJobResponse, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
+    DispatchTaskRequest, DispatchTaskResponse, ForgetNodeRequest, ForgetNodeResponse,
+    GetJobStatusRequest, GetJobStatusResponse, HeartbeatRequest, HeartbeatResponse, NodeInfo,
+    PingRequest, PingResponse, RegisterRequest, RegisterResponse, RemovePeerRequest,
+    RemovePeerResponse, ReplicateJobsRequest, ReplicateJobsResponse, ReportTaskResultRequest,
+    ReportTaskResultResponse, ResourceSnapshot, SubmitJobRequest, SubmitJobResponse, VoteRequest,
+    VoteResponse, node_agent_server::NodeAgent,
 };
 use raft::{RaftMessage, Role};
 use runtime::{
@@ -22,7 +23,10 @@ use tokio::sync::RwLock;
 use tonic::{Request, Response, Status};
 
 use crate::{
-    client::{add_peer, client_pool::ClientPool, get_job_status, report_task_result, submit_job},
+    client::{
+        add_peer, client_pool::ClientPool, get_job_status, ping, remove_peer, report_task_result,
+        submit_job,
+    },
     node::state::NodeState,
     orchestrator::task_key,
     system::SystemSnapshot,
@@ -41,6 +45,11 @@ impl NodeAgentService {
     pub fn new(state: Arc<RwLock<NodeState>>, client_pool: ClientPool) -> Self {
         Self { state, client_pool }
     }
+}
+
+fn save_failed(e: std::io::Error) -> Status {
+    tracing::error!("Could not save state: {}", e);
+    Status::internal(format!("Could not save state: {}", e))
 }
 
 async fn forget_task(state: &RwLock<NodeState>, key: &str) {
@@ -175,6 +184,7 @@ impl NodeAgent for NodeAgentService {
             req.term,
             req.data_version.map(Into::into).unwrap_or_default(),
         );
+        state.save().map_err(save_failed)?;
 
         drop(state);
 
@@ -203,6 +213,7 @@ impl NodeAgent for NodeAgentService {
             .raft
             .handle_append_entries_request(req.leader_id, req.term);
         let data_version = state.raft.data_version;
+        state.save().map_err(save_failed)?;
 
         drop(state);
 
@@ -247,6 +258,7 @@ impl NodeAgent for NodeAgentService {
             state.orchestrator.restore(jobs);
             state.raft.data_version = version;
         }
+        state.save().map_err(save_failed)?;
 
         Ok(Response::new(ReplicateJobsResponse {
             term: state.raft.term,
@@ -313,6 +325,54 @@ impl NodeAgent for NodeAgentService {
             }
             _ => Err(Status::internal("Unexpected raft message type")),
         }
+    }
+
+    async fn forget_node(
+        &self,
+        request: Request<ForgetNodeRequest>,
+    ) -> Result<Response<ForgetNodeResponse>, Status> {
+        let node = request.into_inner().node;
+        let peers = self.state.read().await.raft.peers.clone();
+        let mut matching = peers
+            .iter()
+            .filter(|p| p.node_id == node || p.hostname == node);
+        let error = match (matching.next(), matching.next()) {
+            (Some(_), Some(_)) => "Several nodes have this name, use the node ID".to_string(),
+            (None, _) => format!(
+                "Unknown node, the known nodes are: {}",
+                peers
+                    .iter()
+                    .map(|p| format!("{} ({})", p.hostname, p.node_id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            (Some(peer), None) if ping(&self.client_pool, &peer.addr()).await.is_ok() => {
+                "The node is still running, stop its agent first".to_string()
+            }
+            (Some(peer), None) => {
+                let removed = peer.node_id.clone();
+                {
+                    let mut s = self.state.write().await;
+                    s.raft.remove_peer(&removed);
+                    s.save().map_err(save_failed)?;
+                }
+                tracing::info!(node_id = %removed, "Node removed by the user");
+                // The other survivors count it as well
+                for other in peers.iter().filter(|p| p.node_id != removed) {
+                    if let Err(e) =
+                        remove_peer(&self.client_pool, &other.addr(), removed.clone()).await
+                    {
+                        tracing::warn!(peer = %other.node_id, "RemovePeer failed: {}", e);
+                    }
+                }
+                String::new()
+            }
+        };
+
+        Ok(Response::new(ForgetNodeResponse {
+            success: error.is_empty(),
+            error,
+        }))
     }
 
     async fn dispatch_task(
@@ -454,10 +514,12 @@ impl NodeAgent for NodeAgentService {
                     error: "Leader changed, submit again.".to_string(),
                 }));
             }
-            state.orchestrator.submit_job(job_spec).map(|()| {
+            let result = state.orchestrator.submit_job(job_spec).map(|()| {
                 state.raft.bump_data_version();
                 state.raft.data_version
-            })
+            });
+            state.save().map_err(save_failed)?;
+            result
         };
 
         let version = match submit_job_res {

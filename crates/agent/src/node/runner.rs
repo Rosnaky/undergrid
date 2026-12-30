@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Instant};
 
-use mesh::undergrid::{JobSnapshot, ReplicateJobsRequest};
 use raft::{RaftMessage, Role};
 use runtime::task::TaskSpec;
 use tokio::sync::RwLock;
@@ -27,7 +26,13 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
                 return;
             }
             tracing::info!(term = s.raft.term, "Starting election");
-            s.raft.start_election()
+            let msgs = s.raft.start_election();
+            // Never vote twice in a term, even after a restart
+            if let Err(e) = s.save() {
+                tracing::error!("Could not save state, not asking for votes: {}", e);
+                return;
+            }
+            msgs
         };
 
         let mut vote_futures = vec![];
@@ -187,17 +192,7 @@ async fn send_jobs_to_followers(state: &Arc<RwLock<NodeState>>, pool: &ClientPoo
         return;
     }
 
-    let request = ReplicateJobsRequest {
-        term: s.raft.term,
-        leader_id: s.raft.node_id.clone(),
-        data_version: Some(version.into()),
-        jobs: s
-            .orchestrator
-            .jobs
-            .values()
-            .map(JobSnapshot::from)
-            .collect(),
-    };
+    let request = s.jobs_request();
     for (node_id, addr) in behind {
         s.replicating.insert(node_id.clone());
         let (state, pool, request) = (state.clone(), pool.clone(), request.clone());
@@ -223,6 +218,12 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
     let to_dispatch: Vec<(String, TaskSpec, String)> = {
         let mut guard = state.write().await;
         let s = &mut *guard;
+
+        // Peers, terms and task results since the last tick
+        if let Err(e) = s.save() {
+            tracing::error!("Could not save state: {}", e);
+            return;
+        }
 
         if !matches!(s.raft.role, raft::Role::Leader) {
             return;
@@ -261,6 +262,13 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
         }
         if !all_dispatches.is_empty() {
             s.raft.bump_data_version();
+            if let Err(e) = s.save() {
+                tracing::error!("Could not save state, not dispatching: {}", e);
+                for (job_id, spec, _) in &all_dispatches {
+                    s.orchestrator.requeue_task(job_id, &spec.id);
+                }
+                return;
+            }
         }
 
         all_dispatches

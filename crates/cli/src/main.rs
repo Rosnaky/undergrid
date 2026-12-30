@@ -4,8 +4,8 @@ use clap::{Parser, Subcommand};
 use mesh::{
     auth::{AddToken, Token},
     undergrid::{
-        GetJobStatusRequest, JobStatus as ProtoJobStatus, SubmitJobRequest, TaskSpec,
-        node_agent_client::NodeAgentClient,
+        ForgetNodeRequest, GetJobStatusRequest, JobStatus as ProtoJobStatus, SubmitJobRequest,
+        TaskSpec, node_agent_client::NodeAgentClient,
     },
 };
 use tonic::transport::Endpoint;
@@ -21,6 +21,18 @@ enum Commands {
     Status {
         /// Job ID
         job_id: String,
+    },
+    /// Manage nodes
+    #[command(subcommand)]
+    Node(NodeCommands),
+}
+
+#[derive(Subcommand)]
+enum NodeCommands {
+    /// Remove a node that is gone for good, so that the others can continue
+    Remove {
+        /// Hostname or node ID
+        node: String,
     },
 }
 
@@ -111,6 +123,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 println!("Job '{}' not found", job_id);
+            }
+        }
+        Commands::Node(NodeCommands::Remove { node }) => {
+            let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);
+            let response = client
+                .forget_node(ForgetNodeRequest { node: node.clone() })
+                .await?
+                .into_inner();
+
+            if response.success {
+                println!("Node '{}' removed", node);
+            } else {
+                eprintln!("Node not removed: {}", response.error);
+                std::process::exit(1);
             }
         }
     }

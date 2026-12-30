@@ -1,10 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::Path,
+};
 
+use mesh::undergrid::{JobSnapshot, ReplicateJobsRequest};
 use raft::{DataVersion, RaftNode};
+use runtime::job::Job;
 use scheduler::NodeResources;
 use tokio::time::Instant;
 
-use crate::{orchestrator::Orchestrator, system::SystemSnapshot};
+use crate::{node::storage::Storage, orchestrator::Orchestrator, system::SystemSnapshot};
 
 pub struct NodeState {
     pub hostname: String,
@@ -19,6 +25,7 @@ pub struct NodeState {
     pub cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
+    storage: Option<Storage>,
 }
 
 impl NodeState {
@@ -42,6 +49,48 @@ impl NodeState {
             cluster_id: None,
             raft: RaftNode::new(node_id.clone(), Vec::new()),
             orchestrator,
+            storage: None,
+        }
+    }
+
+    /// Restore the state saved in `dir` and keep saving to it
+    pub fn load(&mut self, dir: &Path) -> io::Result<()> {
+        let (storage, jobs) = Storage::open(dir, self.port, &mut self.raft)?;
+        if let Some(request) = jobs {
+            let jobs = request
+                .jobs
+                .into_iter()
+                .map(Job::try_from)
+                .collect::<Result<_, _>>()
+                .map_err(io::Error::other)?;
+            self.orchestrator.restore(jobs);
+        }
+        self.storage = Some(storage);
+        Ok(())
+    }
+
+    /// Must succeed before other nodes rely on the state
+    pub fn save(&mut self) -> io::Result<()> {
+        // Taken out so that the jobs can be read
+        let Some(mut storage) = self.storage.take() else {
+            return Ok(());
+        };
+        let result = storage.save(&self.raft, || self.jobs_request());
+        self.storage = Some(storage);
+        result
+    }
+
+    pub fn jobs_request(&self) -> ReplicateJobsRequest {
+        ReplicateJobsRequest {
+            term: self.raft.term,
+            leader_id: self.raft.node_id.clone(),
+            data_version: Some(self.raft.data_version.into()),
+            jobs: self
+                .orchestrator
+                .jobs
+                .values()
+                .map(JobSnapshot::from)
+                .collect(),
         }
     }
 
