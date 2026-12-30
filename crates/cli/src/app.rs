@@ -63,6 +63,9 @@ pub enum AppCommands {
         /// Leave the volumes on the node instead of making a last copy
         #[arg(long)]
         keep_volumes: bool,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
     },
     /// Start an app whose node is gone from its newest copy
     Recover {
@@ -203,10 +206,25 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
                 _ => change(client, app, AppAction::Start, "started").await?,
             }
         }
-        AppCommands::Remove { app, keep_volumes } => {
+        AppCommands::Remove {
+            app,
+            keep_volumes,
+            yes,
+        } => {
             let known = get_apps(client).await?;
             let status = live(&known, &app).ok_or_else(|| format!("Unknown app {}", app))?;
-            if status.address.is_empty() {
+            let is_offline = status.address.is_empty();
+            let effect = match (is_offline, keep_volumes) {
+                (true, _) => "It is on no online machine, so no last copy is made.".to_string(),
+                (_, true) => format!("It stops, and its volumes stay on {}.", status.hostname),
+                _ => format!(
+                    "It stops, and its volumes on {} are deleted after a last copy.",
+                    status.hostname
+                ),
+            };
+            println!("{}", effect);
+            confirm(&format!("Remove '{}'?", app), yes)?;
+            if is_offline {
                 // Its node only removes the containers once it is back
                 return change(client, app, AppAction::Remove, "removed").await;
             }

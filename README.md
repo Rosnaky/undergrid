@@ -196,7 +196,7 @@ undergrid --node http://<NODE_IP>:7070 app recover <app>
 ```
 With 2 nodes, run `node remove` for the old one before that, as described [below](#when-a-machine-fails). If the old machine comes back, it stops the app but keeps its old volumes until you delete them with `docker volume rm`.
 
-`app remove` makes a last copy and deletes the volumes. With `--keep-volumes` they stay on the node instead. Start a removed app again with its old settings and data, or with new settings from a folder
+`app remove` makes a last copy and deletes the volumes. With `--keep-volumes` they stay on the node instead. It asks first, `--yes` skips the question. Start a removed app again with its old settings and data, or with new settings from a folder
 ```
 undergrid --node http://<NODE_IP>:7070 app start <app>
 undergrid --node http://<NODE_IP>:7070 app deploy path/to/folder --data last
