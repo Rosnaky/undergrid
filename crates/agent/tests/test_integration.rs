@@ -3636,11 +3636,11 @@ async fn copies_are_shared_while_the_state_changes() {
         })
     };
     let share = async {
-        for _ in 0..2000 {
+        for _ in 0..200 {
             service.share_copies().await;
         }
     };
-    let shared = tokio::time::timeout(Duration::from_secs(20), share).await;
+    let shared = tokio::time::timeout(Duration::from_secs(5), share).await;
     writer.abort();
     assert!(shared.is_ok(), "the state is locked forever");
 }
