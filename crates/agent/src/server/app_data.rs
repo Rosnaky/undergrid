@@ -115,6 +115,7 @@ impl NodeAgentService {
                 Err(e)
             }
         };
+        self.state.write().await.changed_apps.insert(app.id.clone());
         let resumed = self.resume(&app, &data).await;
         result.map_err(failed)?;
         resumed.map_err(|e| {
@@ -366,7 +367,7 @@ async fn extract_volumes(
     loop {
         match next_part(stream).await? {
             Part::Target(target) => {
-                let volume = data.volume(&target.volume).await?;
+                let volume = data.volume_or_create(&target.volume).await?;
                 data::extract(&volume, stream).await?;
                 volumes.push(volume);
             }

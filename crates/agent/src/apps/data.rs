@@ -98,6 +98,14 @@ impl AppData {
         })
     }
 
+    /// Docker keeps volumes that were taken out of the compose file, so copies contain them too
+    pub async fn volume_or_create(&self, name: &str) -> Result<String, String> {
+        match self.volumes().await?.remove(name) {
+            Some(volume) => Ok(volume),
+            None => self.compose.create_volume(name).await,
+        }
+    }
+
     /// Data that would be left behind, since it is not in a named volume
     pub async fn unnamed_volume(&self) -> Result<Option<String>, String> {
         let volumes = self.volumes().await?;

@@ -115,6 +115,19 @@ impl Compose {
         Ok(pairs(&output(cmd, None, TIMEOUT).await?).collect())
     }
 
+    /// Create a volume that is not in the compose file
+    pub async fn create_volume(&self, name: &str) -> Result<String, String> {
+        let volume = format!("{}_{}", self.project, name);
+        let mut cmd = docker();
+        cmd.args(["volume", "create", "--label"])
+            .arg(format!("com.docker.compose.project={}", self.project))
+            .arg("--label")
+            .arg(format!("com.docker.compose.volume={}", name))
+            .arg(&volume);
+        output(cmd, None, TIMEOUT).await?;
+        Ok(volume)
+    }
+
     /// Docker's name and the path of each mounted volume
     pub async fn volume_mounts(&self) -> Result<Vec<(String, String)>, String> {
         let ids = self.without_config(&["ps", "--all", "--quiet"]).await?;

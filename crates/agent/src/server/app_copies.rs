@@ -36,6 +36,9 @@ const SHARE_INTERVAL: Duration = Duration::from_secs(30);
 const RESTORE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub(super) const COPIES_UNKNOWN: &str =
+    "Not all machines have told the leader about their copies yet, try again in a minute";
+
 /// Stops a node that never gets done, e.g. because files cannot be deleted
 const MAX_ORDERS: usize = 100;
 
@@ -45,7 +48,8 @@ const FAILED_COPY_DELAY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Last try to copy an app
 pub struct Attempt {
     at: Instant,
-    was_running: bool,
+    /// The app could have changed its data since then
+    changed: bool,
     /// Tries in a row
     failures: u32,
     deployment: String,
@@ -61,7 +65,7 @@ impl Attempt {
             _ => interval.max(FAILED_COPY_DELAY),
         };
         // The data of a stopped app does not change
-        self.at.elapsed() >= wait && (app.running || self.was_running || self.failures > 0)
+        self.at.elapsed() >= wait && (app.running || self.changed || self.failures > 0)
     }
 }
 
@@ -123,8 +127,13 @@ impl NodeAgentService {
         drop(s);
         for app in own_apps {
             let k = (app.id.clone(), app.created_ms);
-            let is_due = match attempts.get(&k) {
-                Some(attempt) => attempt.is_due(&app, interval),
+            let is_due = match attempts.get_mut(&k) {
+                Some(attempt) => {
+                    let mut s = self.state.write().await;
+                    attempt.changed |= app.running | s.changed_apps.remove(&app.id);
+                    drop(s);
+                    attempt.is_due(&app, interval)
+                }
                 None => !copies::list(&dir).iter().any(|c| {
                     let age = now_ms().checked_sub(c.taken_ms);
                     key(c) == k && age.is_some_and(|a| (a as u128) < interval.as_millis())
@@ -144,7 +153,7 @@ impl NodeAgentService {
             let failures = attempts.get(&k).map_or(0, |a| a.failures);
             let attempt = Attempt {
                 at: Instant::now(),
-                was_running: app.running,
+                changed: app.running,
                 failures: if result.is_ok() { 0 } else { failures + 1 },
                 deployment: apps::deployment(&app),
             };
@@ -457,12 +466,8 @@ impl NodeAgentService {
             data.mark_restored(app)?;
             return data.unmark_spare();
         }
-        // Spare volumes are better than nothing
-        let newest = newest.ok_or("No online machine has the copy")?;
-        data.make_room().await?;
-
         tracing::info!(app = %app.id, "Bringing back the data from a copy");
-        match newest {
+        match newest.ok_or("No online machine has the copy")? {
             (_, Some(source)) => {
                 let mut stream = self.fetch(&source).await?;
                 self.restore_from(&current, &data, &mut stream).await
@@ -497,12 +502,14 @@ impl NodeAgentService {
         data: &AppData,
         stream: &mut (impl Stream<Item = Result<VolumeData, Status>> + Unpin),
     ) -> Result<(), String> {
+        // Spare volumes are better than a copy that cannot be reached
+        let Part::App(_) = next_part(stream).await? else {
+            return Err("The copy is damaged".to_string());
+        };
+        data.make_room().await?;
         // The volumes are worthless until all of them are complete
         data.mark_spare(app, None)?;
         let result = async {
-            let Part::App(_) = next_part(stream).await? else {
-                return Err("The copy is damaged".to_string());
-            };
             data.prepare(self.client_pool.token(), app).await?;
             fill_volumes(data, stream).await?;
             data.clear().await
@@ -519,11 +526,14 @@ impl NodeAgentService {
     pub(super) async fn remove(&self, req: RemoveAppRequest) -> Result<(), Status> {
         let _lock = self.lock_app(&req.app_id).await?;
         let (app, data) = self.app_here(&req.app_id).await?;
+        let dir = self.state.read().await.apps_dir();
         // Its copy still exists
-        let is_restoring = apps::needs_restore(&self.state.read().await.apps_dir(), &app);
+        let is_restoring = apps::needs_restore(&dir, &app);
         let is_incomplete = data.spare().is_some() && data.spare_newer_than().is_none();
-        // They are from before the restore, and could be newer than the copy
-        let keep_volumes = req.keep_volumes || (is_restoring && !is_incomplete);
+        // They are from before the restore or from an older app
+        let keep_volumes = req.keep_volumes
+            || (is_restoring && !is_incomplete)
+            || apps::needs_empty_check(&dir, &app);
         if !is_restoring && !keep_volumes {
             let copied = async {
                 data.stop().await?;
@@ -591,11 +601,8 @@ impl NodeAgentService {
                 }
                 _ => {}
             }
-            let is_known = |id| s.copies.term == s.raft.term && s.copies.nodes.contains_key(id);
-            if !s.raft.peers.iter().all(|p| is_known(&p.node_id)) {
-                return Err(Status::unavailable(
-                    "Not all machines have told the leader about their copies yet, try again in a minute",
-                ));
+            if !s.knows_all_copies() {
+                return Err(Status::unavailable(COPIES_UNKNOWN));
             }
             (old, s.copy_sources())
         };
@@ -681,7 +688,7 @@ mod tests {
         let is_due = |minutes: u64, failures, app: &App| {
             let attempt = Attempt {
                 at: Instant::now() - Duration::from_secs(minutes * 60),
-                was_running: false,
+                changed: false,
                 failures,
                 deployment: "01".repeat(24),
             };
@@ -699,6 +706,13 @@ mod tests {
         };
         assert!(!is_due(60, 0, &stopped));
         assert!(is_due(60, 1, &stopped));
+        let pushed = Attempt {
+            at: Instant::now() - COPY_INTERVAL,
+            changed: true,
+            failures: 0,
+            deployment: String::new(),
+        };
+        assert!(pushed.is_due(&stopped, COPY_INTERVAL));
 
         let updated = App {
             bundle: vec![2; 24],

@@ -39,6 +39,7 @@ use crate::{
     orchestrator::{
         Orchestrator, is_valid_app_id, orchestrator_error::OrchestratorError, task_key,
     },
+    server::app_copies::COPIES_UNKNOWN,
     system::SystemSnapshot,
     update,
 };
@@ -996,6 +997,9 @@ impl NodeAgent for NodeAgentService {
         }
         let (is_live, sources) = {
             let s = self.state.read().await;
+            if !s.knows_all_copies() {
+                return Err(Status::unavailable(COPIES_UNKNOWN));
+            }
             let app = s.orchestrator.apps.get(&req.app_id);
             (
                 app.is_some_and(|a| a.created_ms == req.created_ms),

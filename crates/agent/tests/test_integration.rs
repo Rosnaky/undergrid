@@ -3404,6 +3404,15 @@ volumes: {data: {}}
 
     // Both nodes get a copy, and the app keeps running
     in_volume(&volume(old), "chown 70:80 . && echo one > file");
+    // Docker keeps volumes that were taken out of the compose file
+    let unused = |i: usize| format!("undergrid-{}-test_unused", ports[i]);
+    let project = format!("com.docker.compose.project=undergrid-{}-test", ports[old]);
+    std::process::Command::new("docker")
+        .args(["volume", "create", "--label", &project, "--label"])
+        .args(["com.docker.compose.volume=unused", &unused(old)])
+        .output()
+        .unwrap();
+    in_volume(&unused(old), "echo unused > file");
     let container = web(old, "running");
     for _ in 0..100 {
         // The app counts as started a bit later
@@ -3481,6 +3490,8 @@ volumes: {data: {}}
     wait_until(&|| !web(new, "running").is_empty()).await;
     let content = "stat -c '%u:%g' . && cat file";
     assert_eq!(in_volume(&volume(new), content), "70:80\none\n");
+
+    assert_eq!(in_volume(&unused(new), "cat file"), "unused\n");
 
     // Without a last copy it keeps its data and runs on
     let remove = RemoveAppRequest {
@@ -3602,7 +3613,7 @@ volumes: {data: {}}
         sleep(Duration::from_millis(100)).await;
     }
     assert!(error.contains("older data"), "{}", error);
-    client.remove_app(remove).await.unwrap();
+    client.remove_app(remove.clone()).await.unwrap();
     assert_eq!(in_volume(&volume(new), "cat file"), "three\n");
 
     // Volumes from before a move are used if they are newer than the copy
@@ -3623,7 +3634,7 @@ volumes: {data: {}}
     client.remove_app(keep).await.unwrap();
     let mut fresh = deploy;
     fresh.app.as_mut().unwrap().empty = true;
-    let deployed = client.deploy_app(fresh).await.unwrap();
+    let deployed = client.deploy_app(fresh.clone()).await.unwrap();
     assert_eq!(deployed.into_inner().error, "");
     let mut status = Default::default();
     for _ in 0..200 {
@@ -3638,7 +3649,10 @@ volumes: {data: {}}
     let report = status.report.unwrap_or_default();
     assert!(report.error.contains("older data"), "{:?}", report);
     assert!(web(new, "running").is_empty());
+    client.remove_app(remove).await.unwrap();
     assert_eq!(in_volume(&volume(new), "cat file"), "three\n");
+    let deployed = client.deploy_app(fresh).await.unwrap();
+    assert_eq!(deployed.into_inner().error, "");
     std::process::Command::new("docker")
         .args(["volume", "rm", &volume(new)])
         .output()
@@ -3662,7 +3676,7 @@ volumes: {data: {}}
             .output()
             .unwrap();
         std::process::Command::new("docker")
-            .args(["volume", "rm", &volume(i)])
+            .args(["volume", "rm", &volume(i), &unused(i)])
             .output()
             .unwrap();
     }
@@ -3674,7 +3688,8 @@ volumes: {data: {}}
 #[tokio::test]
 async fn old_copies_do_not_replace_newer_ones() {
     use mesh::undergrid::{
-        App, CopyInfo, NextCopyRequest, NodeCopies, RestoreAppRequest, node_agent_server::NodeAgent,
+        App, CopyInfo, ForgetAppRequest, NextCopyRequest, NodeCopies, RestoreAppRequest,
+        node_agent_server::NodeAgent,
     };
     use tonic::Request;
 
@@ -3729,6 +3744,12 @@ async fn old_copies_do_not_replace_newer_ones() {
     };
     leader.state.write().await.orchestrator.apps.clear();
     let early = service.restore_app(Request::new(restore.clone())).await;
+    assert_eq!(early.unwrap_err().code(), tonic::Code::Unavailable);
+    let forget = ForgetAppRequest {
+        app_id: "test".to_string(),
+        created_ms: 1,
+    };
+    let early = service.forget_app(Request::new(forget)).await;
     assert_eq!(early.unwrap_err().code(), tonic::Code::Unavailable);
     let _ = ask(&other.node_id, vec![copy(1)], None).await;
     let unknown = service.restore_app(Request::new(restore)).await;

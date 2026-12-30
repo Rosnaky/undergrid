@@ -39,11 +39,12 @@ pub struct NodeState {
     pub copies: ClusterCopies,
     pub copy_errors: HashMap<String, String>, // app_id -> why there is no new copy
     pub copy_limit: u64,
-    pub moving_apps: HashSet<String>, // being moved away from a node they fail on
+    pub changed_apps: HashSet<String>, // got new files, maybe while they were stopped
+    pub moving_apps: HashSet<String>,  // being moved away from a node they fail on
     pub refused_moves: HashMap<(String, String), std::time::Instant>, // app_id and node_id
-    pub synced: bool,                 // has the leader's jobs and apps
+    pub synced: bool,                  // has the leader's jobs and apps
     pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
-    pub replicating: HashSet<String>, // node_ids being updated
+    pub replicating: HashSet<String>,  // node_ids being updated
     cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
@@ -72,6 +73,7 @@ impl NodeState {
             copies: ClusterCopies::default(),
             copy_errors: HashMap::new(),
             copy_limit: DEFAULT_COPY_SPACE_GB * 1_000_000_000,
+            changed_apps: HashSet::new(),
             moving_apps: HashSet::new(),
             refused_moves: HashMap::new(),
             synced: false,
@@ -139,6 +141,13 @@ impl NodeState {
                 })
             })
             .collect()
+    }
+
+    /// Whether all online nodes have told this leader about their copies
+    pub fn knows_all_copies(&self) -> bool {
+        self.raft.peers.iter().all(|p| {
+            self.copies.term == self.raft.term && self.copies.nodes.contains_key(&p.node_id)
+        })
     }
 
     /// Nodes with jobs of another cluster must not join, one side would lose them
