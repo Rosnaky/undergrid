@@ -121,19 +121,18 @@ pub fn describe_removal(status: &AppStatus, keep_volumes: bool) -> String {
     }
 }
 
-/// Makes a last copy unless the volumes are kept
+/// Without a last copy. Its node only removes the containers once it is back
+pub async fn remove_offline(client: &mut Client, app: &str) -> Result<String, Error> {
+    change(client, app, AppAction::Remove, "removed").await
+}
+
+/// Makes a last copy unless the volumes are kept. Fails if the node is offline
 pub async fn remove(
     client: &mut Client,
     token: &Token,
     app: &str,
     keep_volumes: bool,
 ) -> Result<String, Error> {
-    let known = get_apps(client).await?;
-    let status = live(&known, app).ok_or_else(|| format!("Unknown app {}", app))?;
-    if status.address.is_empty() {
-        // Its node only removes the containers once it is back
-        return change(client, app, AppAction::Remove, "removed").await;
-    }
     let request = RemoveAppRequest {
         app_id: app.to_string(),
         keep_volumes,
@@ -364,18 +363,18 @@ pub async fn push(
             transfer::send(&mut reader, &tx, identity).await
         };
         let Ok(hash) = sent.await else {
-            return true;
+            return Ok(());
         };
         // Without the hash the node ignores what it got
-        let is_complete = read.await.is_ok_and(|result| result.is_ok());
-        if is_complete {
-            let _ = transfer::send_part(Part::Sha256(hash), &tx, identity).await;
-        }
-        is_complete
+        read.await??;
+        let _ = transfer::send_part(Part::Sha256(hash), &tx, identity).await;
+        Ok::<_, Error>(())
     };
-    let (is_complete, response) = tokio::join!(send, node.push_volume(ReceiverStream::new(rx)));
+    let (sent, response) = tokio::join!(send, node.push_volume(ReceiverStream::new(rx)));
+    if let Err(e) = sent {
+        return Err(format!("Nothing was changed, could not read {}", e).into());
+    }
     match response {
-        _ if !is_complete => Err("Could not read all files, nothing was changed".into()),
         Ok(_) => Ok(format!("Copied '{}'", path)),
         Err(e) if e.code() == Code::AlreadyExists => {
             Err(format!("{}, use replace to delete them", e.message()).into())
@@ -393,11 +392,19 @@ pub async fn pull(node: &mut Client, app: &str, volume: &str, path: &str) -> Res
         app_id: app.to_string(),
         volume: volume.to_string(),
     };
-    let response = node.pull_volume(request).await.map_err(message)?;
-    let mut stream = response.into_inner();
     let part = format!("{}.part", path.trim_end_matches(['/', '\\']));
+    let mut file = files::create_private(&part).await.map_err(|e| {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return format!("Failed to create '{}': {}", part, e);
+        }
+        format!(
+            "'{}' exists, delete it if nothing is being saved there",
+            part
+        )
+    })?;
     let result = async {
-        let mut file = files::create_private(&part).await?;
+        let response = node.pull_volume(request).await.map_err(message)?;
+        let mut stream = response.into_inner();
         transfer::receive(&mut stream, &mut file).await?;
         file.sync_all().await?;
         if is_tar(path) {

@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use cli::apps::{self, Data};
+use cli::{
+    Error,
+    apps::{self, Data},
+};
 use eframe::egui;
 use mesh::undergrid::{App, AppStatus, CopyInfo, GetAppsResponse};
 
@@ -152,7 +155,10 @@ fn summary(status: &AppStatus, app: &App) -> (egui::Color32, String) {
     }
     let is_bad = report.failing
         || !report.error.is_empty()
-        || (report.services.iter()).any(|s| s.health == "unhealthy" || s.state == "restarting");
+        || (report.services.iter()).any(|s| {
+            let has_failed = s.state == "exited" && s.exit_code != 0;
+            s.health == "unhealthy" || s.state == "restarting" || has_failed
+        });
     if is_bad {
         return (BAD, format!("has a problem on {}", status.hostname));
     }
@@ -253,7 +259,14 @@ fn ask_remove(state: &mut State, app: String) {
         state.question = Some(Question {
             title: format!("Remove {}?", app),
             text: apps::describe_removal(status, false),
-            answers: vec![("Remove".to_string(), action(app, false))],
+            answers: vec![(
+                "Remove".to_string(),
+                Box::new(move |state| {
+                    state.start(format!("Remove {}", app), |target, _| async move {
+                        apps::remove_offline(&mut target.connect().await?, &app).await
+                    });
+                }),
+            )],
         });
         return;
     }
@@ -269,11 +282,35 @@ fn ask_remove(state: &mut State, app: String) {
     });
 }
 
+/// Reading a big folder takes a while. Nothing happens if this is cancelled
 fn deploy(state: &mut State, dir: PathBuf) {
-    let (Some(target), Some(snapshot)) = (&state.target, &state.snapshot) else {
+    const READING: &str = "Reading the folder...";
+    let Some(target) = state.target.clone() else {
         return;
     };
-    let app = match apps::load(&dir, &target.token) {
+    state.question = Some(Question {
+        title: READING.to_string(),
+        text: dir.display().to_string(),
+        answers: vec![],
+    });
+    state.net.spawn(async move {
+        let load = move || apps::load(&dir, &target.token);
+        let app = tokio::task::spawn_blocking(load).await;
+        let app = app.unwrap_or_else(|e| Err(e.into()));
+        move |state: &mut State| {
+            if state.question.as_ref().is_some_and(|q| q.title == READING) {
+                state.question = None;
+                ask_deploy(state, app);
+            }
+        }
+    });
+}
+
+fn ask_deploy(state: &mut State, app: Result<App, Error>) {
+    let Some(snapshot) = &state.snapshot else {
+        return;
+    };
+    let app = match app {
         Ok(app) => app,
         Err(e) => {
             state.question = Some(Question {

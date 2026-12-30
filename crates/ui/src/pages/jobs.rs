@@ -35,7 +35,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
     let Some(snapshot) = &state.snapshot else {
         return;
     };
-    if snapshot.jobs.is_empty() {
+    if snapshot.jobs.is_empty() && snapshot.problem.is_none() {
         ui.weak("No jobs. A job runs tasks once, use apps for things that keep running.");
     }
     let hostname = |id: &str| {

@@ -5,7 +5,6 @@ use std::{
 
 use cli::Error;
 use eframe::egui::{self, Color32, RichText};
-use mesh::auth::Token;
 
 use crate::{
     net::{Net, Snapshot, Target, UpdateSender, load},
@@ -55,6 +54,7 @@ pub struct State {
     pub question: Option<Question>,
     tasks: Vec<Task>,
     last_task: u64,
+    can_close: bool,
     /// The app that is open
     pub app: Option<AppPage>,
     pub deploy_dir: String,
@@ -83,6 +83,7 @@ impl State {
             question: None,
             tasks: vec![],
             last_task: 0,
+            can_close: false,
             app: None,
             deploy_dir: String::new(),
             job_file: String::new(),
@@ -94,6 +95,36 @@ impl State {
         for update in self.net.updates() {
             update(self);
         }
+        self.ask_before_closing(ui.ctx());
+        self.show_page(ui);
+        self.show_question(ui.ctx());
+    }
+
+    /// Closing the window stops what runs in the background
+    fn ask_before_closing(&mut self, ctx: &egui::Context) {
+        let running = self.tasks.iter().filter(|t| t.result.is_none());
+        let running: Vec<_> = running.map(|t| t.title.clone()).collect();
+        let is_closing = ctx.input(|i| i.viewport().close_requested());
+        if !is_closing || self.can_close || running.is_empty() {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        let ctx = ctx.clone();
+        self.ask(
+            "Close anyway?".to_string(),
+            format!(
+                "This is still running and may stop halfway: {}",
+                running.join(", ")
+            ),
+            "Close",
+            Box::new(move |state| {
+                state.can_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }),
+        );
+    }
+
+    fn show_page(&mut self, ui: &mut egui::Ui) {
         if self.target.is_none() {
             egui::CentralPanel::default().show(ui, |ui| pages::connect::show(ui, self));
             return;
@@ -124,7 +155,6 @@ impl State {
                     (Page::Jobs, _) => pages::jobs::show(ui, self),
                 });
         });
-        self.show_question(ui.ctx());
     }
 
     fn show_header(&mut self, ui: &mut egui::Ui) {
@@ -245,6 +275,7 @@ impl State {
         };
         self.is_refreshing = true;
         let address = target.address.clone();
+        let new_token = self.new_token.clone();
         self.net.spawn(async move {
             let result = load(target).await;
             move |state: &mut State| {
@@ -257,6 +288,12 @@ impl State {
                     Ok(snapshot) => {
                         state.snapshot = Some(snapshot);
                         state.error = None;
+                        if !new_token.is_empty() {
+                            match save_token(&new_token) {
+                                Ok(()) => state.new_token.clear(),
+                                Err(e) => state.error = Some(format!("Token not saved: {}", e)),
+                            }
+                        }
                     }
                     Err(e) => state.error = Some(e.to_string()),
                 }
@@ -325,8 +362,7 @@ fn address_file() -> Option<PathBuf> {
 }
 
 /// Save a token like the CLI expects it
-pub fn save_token(text: &str) -> Result<Token, Error> {
-    let token = Token::new(text)?;
+fn save_token(text: &str) -> Result<(), Error> {
     let file = token_file().ok_or("HOME directory not found")?;
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
@@ -337,14 +373,17 @@ pub fn save_token(text: &str) -> Result<Token, Error> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     std::io::Write::write_all(&mut options.open(file)?, text.trim().as_bytes())?;
-    Ok(token)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
-    use mesh::undergrid::{App, AppStatus, GetAppsResponse};
+    use mesh::{
+        auth::Token,
+        undergrid::{App, AppStatus, GetAppsResponse},
+    };
 
     /// Nothing listens there, so the state is never refreshed
     fn window<'a>(address: &str) -> Harness<'a, State> {
@@ -403,5 +442,25 @@ mod tests {
             assert!(window.state().question.is_none());
             assert_eq!(window.state().tasks.len(), 1);
         }
+    }
+
+    #[test]
+    fn closing_asks_while_something_runs() {
+        let mut window = window("http://127.0.0.1:1");
+        for is_running in [false, true] {
+            if is_running {
+                let wait = |_, _| std::future::pending();
+                window.state_mut().start("Copy".to_string(), wait);
+            }
+            let viewport = egui::ViewportId::ROOT;
+            let viewport = window.input_mut().viewports.entry(viewport).or_default();
+            viewport.events.push(egui::ViewportEvent::Close);
+            window.step();
+            assert_eq!(window.state().question.is_some(), is_running);
+        }
+        window.run_steps(2);
+        window.get_by_label("Close").click();
+        window.run_steps(2);
+        assert!(window.state().can_close);
     }
 }

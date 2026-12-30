@@ -120,10 +120,14 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
             let status = apps::live(&known, &app).ok_or_else(|| format!("Unknown app {}", app))?;
             println!("{}", apps::describe_removal(status, keep_volumes));
             confirm(&format!("Remove '{}'?", app), yes)?;
-            if !keep_volumes && !status.address.is_empty() {
-                println!("Making a last copy of '{}', this can take a while...", app);
+            if status.address.is_empty() {
+                apps::remove_offline(client, &app).await?
+            } else {
+                if !keep_volumes {
+                    println!("Making a last copy of '{}', this can take a while...", app);
+                }
+                apps::remove(client, token, &app, keep_volumes).await?
             }
-            apps::remove(client, token, &app, keep_volumes).await?
         }
         AppCommands::Recover { app, yes } => {
             let copy = apps::recoverable(&apps::get_apps(client).await?, &app)?;

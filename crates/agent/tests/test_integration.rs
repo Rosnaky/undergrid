@@ -3015,18 +3015,19 @@ volumes: {data: {}}
         .unwrap();
 
     // It moves by itself if it does not recover
-    for node in &nodes {
-        let report = mesh::undergrid::AppReport {
-            app_id: "test".to_string(),
-            node_id: nodes[old].node_id.clone(),
-            failing: true,
-            ..Default::default()
-        };
-        let mut s = node.state.write().await;
-        s.app_reports.insert("test".to_string(), report);
-    }
     let deadline = Instant::now() + Duration::from_secs(40);
     while place().await.node_id == nodes[old].node_id && Instant::now() < deadline {
+        // The real check of the app replaces the report
+        for node in &nodes {
+            let report = mesh::undergrid::AppReport {
+                app_id: "test".to_string(),
+                node_id: nodes[old].node_id.clone(),
+                failing: true,
+                ..Default::default()
+            };
+            let mut s = node.state.write().await;
+            s.app_reports.insert("test".to_string(), report);
+        }
         sleep(Duration::from_millis(100)).await;
     }
     let moved = place().await;

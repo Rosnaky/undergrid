@@ -3,7 +3,7 @@ use mesh::auth::Token;
 
 use crate::{
     net::Target,
-    state::{BAD, State, save_token, token_file},
+    state::{BAD, State, token_file},
 };
 
 const DEFAULT_PORT: u16 = 7070;
@@ -39,14 +39,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
             let token = if has_token {
                 Token::load().map_err(|e| e.to_string())
             } else {
-                save_token(&state.new_token).map_err(|e| e.to_string())
+                // Saved once it works
+                Token::new(&state.new_token).map_err(|e| e.to_string())
             };
             match (token, full_address(&state.address)) {
                 (Err(e), _) => state.error = Some(e),
                 (_, None) => state.error = Some("Enter an address".to_string()),
                 (Ok(token), Some(address)) => {
                     state.error = None;
-                    state.new_token.clear();
                     state.connect(Target { address, token });
                 }
             }

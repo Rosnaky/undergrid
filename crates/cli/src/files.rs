@@ -1,5 +1,6 @@
 use std::{
     fs::{self, File},
+    io::Write,
     path::{Component, Path},
 };
 
@@ -67,28 +68,86 @@ pub async fn read_as_tar(
     let task = tokio::task::spawn_blocking(move || {
         let mut tar = Builder::new(SyncIoBridge::new(writer));
         tar.follow_symlinks(false);
-        tar.append_dir_all(".", path)?;
+        add_all(&mut tar, Path::new(&path), Path::new("."))?;
         tar.finish()
     });
     Ok((Box::new(reader), task))
 }
 
-/// Can contain secrets, so other users cannot read it
+fn add_all(tar: &mut Builder<impl Write>, source: &Path, name: &Path) -> std::io::Result<()> {
+    let error =
+        |e: std::io::Error| std::io::Error::new(e.kind(), format!("'{}': {}", source.display(), e));
+    let kind = fs::symlink_metadata(source).map_err(error)?.file_type();
+    #[cfg(unix)]
+    if std::os::unix::fs::FileTypeExt::is_socket(&kind) {
+        return Ok(()); // Only exists while its program runs
+    }
+    // The top folder itself can be a link
+    if !kind.is_dir() && name != Path::new(".") {
+        return tar.append_path_with_name(source, name).map_err(error);
+    }
+    tar.append_dir(name, source).map_err(error)?;
+    for entry in fs::read_dir(source).map_err(error)? {
+        let file = entry.map_err(error)?.file_name();
+        add_all(tar, &source.join(&file), &name.join(&file))?;
+    }
+    Ok(())
+}
+
+/// Can contain secrets, so other users cannot read it. The file must not exist yet
 pub async fn create_private(path: &str) -> std::io::Result<tokio::fs::File> {
     let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
     options.open(path).await
 }
 
-/// Unpack a tar file to a new folder
+/// Unpack a tar file to a new folder that only this user can open
 pub async fn unpack(file: &str, dir: &str) -> Result<(), Error> {
-    fs::create_dir(dir)?;
-    let (file, target) = (File::open(file)?, dir.to_string());
-    tokio::task::spawn_blocking(move || tar::Archive::new(file).unpack(target))
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    // Windows allows longer paths in this form
+    let (file, target) = (File::open(file)?, fs::canonicalize(dir)?);
+    tokio::task::spawn_blocking(move || unpack_all(file, &target))
         .await?
         .map_err(|e| format!("Not all files could be written to '{}': {}", dir, e).into())
+}
+
+/// Writes as many files as possible, for example without the links on Windows
+fn unpack_all(file: File, dir: &Path) -> Result<(), Error> {
+    let mut archive = tar::Archive::new(file);
+    let mut problems = vec![];
+    let mut folders = vec![];
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_dir() {
+            folders.push(entry);
+        } else if let Err(e) = entry.unpack_in(dir) {
+            problems.push(describe(&e));
+        }
+    }
+    // Their permissions could prevent writing the files
+    folders.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut folder in folders {
+        if let Err(e) = folder.unpack_in(dir) {
+            problems.push(describe(&e));
+        }
+    }
+    match problems.len() {
+        0 => Ok(()),
+        1 => Err(problems.remove(0).into()),
+        n => Err(format!("{}, and {} more", problems[0], n - 1).into()),
+    }
+}
+
+fn describe(error: &std::io::Error) -> String {
+    match std::error::Error::source(error) {
+        Some(reason) => format!("{}: {}", error, reason),
+        None => error.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -134,6 +193,8 @@ mod tests {
         assert!(super::bundle(&dir, &["../app".to_string()]).is_err());
         assert!(super::bundle(&dir, &["missing".to_string()]).is_err());
 
+        #[cfg(unix)]
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("socket")).unwrap();
         let path = dir.to_str().unwrap();
         let (mut reader, task) = read_as_tar(path, false).await.unwrap();
         let mut data = Vec::new();
@@ -146,10 +207,38 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(copy.join("config/run.sh")).unwrap(), b"#!/bin/sh");
         assert!(copy.join("config/empty").is_dir());
+        assert!(!copy.join("socket").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(copy.join("config/link").is_symlink());
+            let mode = fs::metadata(&copy).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
 
         let (mut reader, task) = read_as_tar("/missing", false).await.unwrap();
         let _ = reader.read_to_end(&mut Vec::new()).await;
         assert!(task.await.unwrap().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_after_a_problem_are_written() {
+        let root = std::env::temp_dir().join(format!("undergrid-unpack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("copy")).unwrap();
+        let mut tar = Builder::new(File::create(root.join("a.tar")).unwrap());
+        for name in ["a", "a/below-a-file", "b"] {
+            let mut header = Header::new_gnu();
+            header.set_mode(0o600);
+            header.set_size(1);
+            tar.append_data(&mut header, name, &b"x"[..]).unwrap();
+        }
+        tar.finish().unwrap();
+        let file = File::open(root.join("a.tar")).unwrap();
+        let error = unpack_all(file, &root.join("copy")).unwrap_err();
+        assert!(error.to_string().contains("below-a-file"), "{}", error);
+        assert!(root.join("copy/b").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

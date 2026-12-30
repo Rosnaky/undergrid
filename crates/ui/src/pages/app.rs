@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use cli::{Error, apps, message};
 use eframe::egui;
@@ -179,7 +182,13 @@ fn show_data(ui: &mut egui::Ui, state: &mut State) {
         return;
     };
     let Some(volumes) = page.volumes.clone() else {
-        if !page.is_loading && page.error.is_none() {
+        if page.error.is_some() {
+            if ui.button("Try again").clicked() {
+                page.error = None;
+            }
+            return;
+        }
+        if !page.is_loading {
             load(
                 state,
                 |mut client, app_id| async move {
@@ -231,11 +240,15 @@ fn show_data(ui: &mut egui::Ui, state: &mut State) {
         ui.horizontal(|ui| {
             if ui
                 .button("Save volume to this path")
-                .on_hover_text("The folder or file must not exist yet")
+                .on_hover_text("Makes a new folder inside if this folder exists")
                 .clicked()
             {
                 let title = format!("Save {} of {}", volume, app);
-                let (app, volume, path) = (app.clone(), volume.clone(), path.clone());
+                let (app, volume, mut path) = (app.clone(), volume.clone(), path.clone());
+                if Path::new(&path).is_dir() {
+                    let folder = Path::new(&path).join(format!("{}-{}", app, volume));
+                    path = folder.display().to_string();
+                }
                 state.start(title, |target, _| async move {
                     let mut client = target.connect().await?;
                     let mut node = apps::node_of(&mut client, &app, &target.token).await?;
