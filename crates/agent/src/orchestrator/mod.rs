@@ -243,9 +243,9 @@ impl Orchestrator {
         } else if app.bundle.len() > MAX_BUNDLE_BYTES {
             "The files of an app must be smaller than 1 MiB"
         } else {
-            let (node_id, created_ms, restore) = match self.apps.get(&app.id) {
-                Some(old) => (old.node_id.clone(), old.created_ms, old.restore),
-                None => (String::new(), now_ms(), None),
+            let (node_id, created_ms, restore, empty) = match self.apps.get(&app.id) {
+                Some(old) => (old.node_id.clone(), old.created_ms, old.restore, old.empty),
+                None => (String::new(), now_ms(), None, app.empty),
             };
             self.apps.insert(
                 app.id.clone(),
@@ -253,6 +253,7 @@ impl Orchestrator {
                     node_id,
                     created_ms,
                     restore,
+                    empty,
                     running: true,
                     ..app
                 },
@@ -295,6 +296,7 @@ impl Orchestrator {
         app.node_id = req.to_node_id.clone();
         // The new node got newer data
         app.restore = None;
+        app.empty = false;
         Ok(())
     }
 

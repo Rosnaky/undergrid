@@ -3095,6 +3095,12 @@ volumes: {data: {}}
     assert!(tar.starts_with(b"./"));
     assert!(!is_running(old));
 
+    // Docker could still be starting containers
+    let mut locks = vec![];
+    for node in &nodes {
+        let lock = node.state.write().await.app_lock("test");
+        locks.push(lock.lock_owned().await);
+    }
     for task in tasks {
         task.abort();
     }
@@ -3307,8 +3313,8 @@ async fn nodes_with_jobs_of_different_clusters_do_not_join() {
     shutdown_node(new);
 }
 
-// Needs Docker
-#[tokio::test]
+// Needs Docker, which would block the heartbeats on a single thread
+#[tokio::test(flavor = "multi_thread")]
 async fn app_comes_back_from_a_copy() {
     use mesh::undergrid::{
         App, CopySource, DeployAppRequest, ForgetAppRequest, ForgetNodeRequest, GetAppsRequest,
@@ -3448,6 +3454,17 @@ volumes: {data: {}}
     };
     let forgotten = client.forget_node(forget).await.unwrap().into_inner();
     assert_eq!(forgotten.error, "");
+    let mut known = None;
+    for _ in 0..50 {
+        if let Ok(response) = client.get_apps(GetAppsRequest {}).await {
+            known = Some(response.into_inner());
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let status = known.unwrap().apps.remove(0);
+    let old_hostname = nodes[old].state.read().await.hostname.clone();
+    assert_eq!((status.hostname, status.online), (old_hostname, false));
     let mut error = String::new();
     for _ in 0..50 {
         // It has to become the leader first
@@ -3465,12 +3482,28 @@ volumes: {data: {}}
     let content = "stat -c '%u:%g' . && cat file";
     assert_eq!(in_volume(&volume(new), content), "70:80\none\n");
 
-    // Removing it makes a last copy, which can be started again
-    in_volume(&volume(new), "echo two > file");
+    // Without a last copy it keeps its data and runs on
     let remove = RemoveAppRequest {
         app_id: "test".to_string(),
         keep_volumes: false,
     };
+    let limit = std::mem::take(&mut nodes[new].state.write().await.copy_limit);
+    let mut error = String::new();
+    for _ in 0..50 {
+        let result = client.remove_app(remove.clone()).await;
+        error = result.unwrap_err().message().to_string();
+        if error.contains("last copy") {
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert!(error.contains("last copy"), "{}", error);
+    assert!(!web(new, "running").is_empty());
+    assert_eq!(in_volume(&volume(new), content), "70:80\none\n");
+    nodes[new].state.write().await.copy_limit = limit;
+
+    // Removing it makes a last copy, which can be started again
+    in_volume(&volume(new), "echo two > file");
     for _ in 0..50 {
         if client.remove_app(remove.clone()).await.is_ok() {
             break;
@@ -3516,7 +3549,7 @@ volumes: {data: {}}
     }
 
     // A new app with the same name starts empty and leaves the copy alone
-    let deployed = client.deploy_app(deploy).await.unwrap();
+    let deployed = client.deploy_app(deploy.clone()).await.unwrap();
     assert_eq!(deployed.into_inner().error, "");
     wait_until(&|| !web(new, "running").is_empty()).await;
     assert_eq!(in_volume(&volume(new), "ls -A"), "");
@@ -3532,6 +3565,44 @@ volumes: {data: {}}
             .all(|c| c.created_ms != created_ms)
     );
 
+    // An app that has to start empty does not use older volumes
+    in_volume(&volume(new), "echo three > file");
+    let keep = RemoveAppRequest {
+        keep_volumes: true,
+        ..remove
+    };
+    client.remove_app(keep).await.unwrap();
+    let mut fresh = deploy;
+    fresh.app.as_mut().unwrap().empty = true;
+    let deployed = client.deploy_app(fresh).await.unwrap();
+    assert_eq!(deployed.into_inner().error, "");
+    let mut status = Default::default();
+    for _ in 0..200 {
+        let known = client.get_apps(GetAppsRequest {}).await.unwrap();
+        status = known.into_inner().apps.remove(0);
+        let report = status.report.clone().unwrap_or_default();
+        if report.error.contains("older data") {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let report = status.report.unwrap_or_default();
+    assert!(report.error.contains("older data"), "{:?}", report);
+    assert!(web(new, "running").is_empty());
+    assert_eq!(in_volume(&volume(new), "cat file"), "three\n");
+    std::process::Command::new("docker")
+        .args(["volume", "rm", &volume(new)])
+        .output()
+        .unwrap();
+    wait_until(&|| !web(new, "running").is_empty()).await;
+    assert_eq!(in_volume(&volume(new), "ls -A"), "");
+
+    // Docker could still be starting containers
+    let mut locks = vec![];
+    for node in &nodes {
+        let lock = node.state.write().await.app_lock("test");
+        locks.push(lock.lock_owned().await);
+    }
     for task in tasks.iter().flatten() {
         task.abort();
     }

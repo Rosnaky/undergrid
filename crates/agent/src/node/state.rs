@@ -189,6 +189,13 @@ impl NodeState {
         {
             self.cluster_id = Some(uuid::Uuid::new_v4().to_string());
         }
+        let mut apps = std::mem::take(&mut self.orchestrator.apps);
+        for app in apps.values_mut() {
+            if let Some((hostname, _)) = self.hostname_and_addr(&app.node_id) {
+                app.hostname = hostname;
+            }
+        }
+        self.orchestrator.apps = apps;
         // Taken out so that the jobs can be read
         let Some(mut storage) = self.storage.take() else {
             return Ok(());

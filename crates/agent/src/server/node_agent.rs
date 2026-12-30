@@ -816,7 +816,9 @@ impl NodeAgent for NodeAgentService {
                         ..app.clone()
                     }),
                     online: hostname.is_some(),
-                    hostname: hostname.unwrap_or_else(|| app.node_id.clone()),
+                    hostname: hostname
+                        .or_else(|| Some(app.hostname.clone()).filter(|h| !h.is_empty()))
+                        .unwrap_or_else(|| app.node_id.clone()),
                     report: s
                         .app_reports
                         .get(&app.id)

@@ -289,6 +289,10 @@ message App {
     map<string, uint64> failed_nodes = 10;
     // Its node has to bring back this copy before the first start
     Restore restore = 11;
+    // Does not start for the first time if its node still has older volumes
+    bool empty = 12;
+    // Of its node, which could be gone
+    string hostname = 13;
 }
 
 message Restore {

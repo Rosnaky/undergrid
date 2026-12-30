@@ -171,6 +171,16 @@ pub fn needs_restore(root: &Path, app: &App) -> bool {
     })
 }
 
+fn empty_marker(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{}.empty", id))
+}
+
+/// Whether an app that has to start empty was not checked for older volumes yet
+pub fn needs_empty_check(root: &Path, app: &App) -> bool {
+    let checked = fs::read_to_string(empty_marker(root, &app.id));
+    app.empty && checked.ok() != Some(app.created_ms.to_string())
+}
+
 fn local_apps(root: &Path) -> Vec<String> {
     fs::read_dir(root)
         .into_iter()
@@ -353,7 +363,16 @@ async fn update(
     if needs_restore(root, app) {
         return Ok(vec![].into());
     }
-    AppData::new(root, port, id).claim_spare(app).await?;
+    let data = AppData::new(root, port, id);
+    if needs_empty_check(root, app) {
+        if let Err(e) = data.make_room().await {
+            // Volumes in use cannot be deleted
+            compose.down().await?;
+            return Err(e);
+        }
+        fs::write(empty_marker(root, id), app.created_ms.to_string()).map_err(|e| e.to_string())?;
+    }
+    data.claim_spare(app).await?;
 
     let mut services = compose.services().await?;
     if services.iter().any(|s| s.state == "paused") {

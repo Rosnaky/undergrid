@@ -138,7 +138,7 @@ pub type Error = Box<dyn std::error::Error>;
 pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Result<(), Error> {
     match command {
         AppCommands::Deploy { dir, data } => {
-            let app = load(Path::new(&dir), token)?;
+            let mut app = load(Path::new(&dir), token)?;
             let id = app.id.clone();
             let known = get_apps(client).await?;
             let is_live = live(&known, &id).is_some();
@@ -149,9 +149,11 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
                 if data.map_or_else(|| ask_for_data(&copy), Ok)? == Data::Last {
                     return restore(client, id, copy.created_ms, Some(app)).await;
                 }
+                app.empty = true;
             } else if data == Some(Data::Last) {
                 return Err(format!("There is no copy of {}", id).into());
             }
+            app.empty |= data == Some(Data::Fresh);
             let response = client
                 .deploy_app(DeployAppRequest { app: Some(app) })
                 .await
@@ -240,6 +242,7 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
             let copy = removed(&known, &app).ok_or_else(|| format!("No removed app {}", app))?;
             let places = holders(&known, &copy).join(", ");
             println!("{} on {}", describe_copy(&copy), places);
+            println!("Machines that are off keep their copy, run this again once they are on.");
             confirm("Delete it for good?", yes)?;
             let request = ForgetAppRequest {
                 app_id: copy.app_id,

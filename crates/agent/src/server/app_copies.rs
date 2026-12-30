@@ -39,8 +39,33 @@ const REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Stops a node that never gets done, e.g. because files cannot be deleted
 const MAX_ORDERS: usize = 100;
 
-/// Last try to copy an app, and whether it was running
-pub type Attempts = HashMap<Key, (Instant, bool)>;
+/// Copying pauses the app, so do not repeat what does not work
+const FAILED_COPY_DELAY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Last try to copy an app
+pub struct Attempt {
+    at: Instant,
+    was_running: bool,
+    /// Tries in a row
+    failures: u32,
+    deployment: String,
+}
+
+impl Attempt {
+    fn is_due(&self, app: &App, interval: Duration) -> bool {
+        let wait = match self.failures {
+            // It could be fixed now
+            1.. if self.deployment != apps::deployment(app) => return true,
+            // The first time could be a short problem
+            0 | 1 => interval,
+            _ => interval.max(FAILED_COPY_DELAY),
+        };
+        // The data of a stopped app does not change
+        self.at.elapsed() >= wait && (app.running || self.was_running || self.failures > 0)
+    }
+}
+
+pub type Attempts = HashMap<Key, Attempt>;
 
 impl NodeAgentService {
     pub async fn run_copies(self) {
@@ -51,12 +76,21 @@ impl NodeAgentService {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        let mut attempts = Attempts::new();
-        loop {
-            tokio::time::sleep(SHARE_INTERVAL).await;
-            self.copy_own_apps(&mut attempts, COPY_INTERVAL).await;
-            self.share_copies().await;
-        }
+        let copy = async {
+            let mut attempts = Attempts::new();
+            loop {
+                tokio::time::sleep(SHARE_INTERVAL).await;
+                self.copy_own_apps(&mut attempts, COPY_INTERVAL).await;
+            }
+        };
+        // A download can take hours
+        let share = async {
+            loop {
+                tokio::time::sleep(SHARE_INTERVAL).await;
+                self.share_copies().await;
+            }
+        };
+        tokio::join!(copy, share);
     }
 
     /// Copy the apps of this node that have no recent copy
@@ -81,10 +115,7 @@ impl NodeAgentService {
         for app in own_apps {
             let k = (app.id.clone(), app.created_ms);
             let is_due = match attempts.get(&k) {
-                // The data of a stopped app does not change
-                Some((at, was_running)) => {
-                    at.elapsed() >= interval && (app.running || *was_running)
-                }
+                Some(attempt) => attempt.is_due(&app, interval),
                 None => !copies::list(&dir).iter().any(|c| {
                     let age = now_ms().checked_sub(c.taken_ms);
                     key(c) == k && age.is_some_and(|a| (a as u128) < interval.as_millis())
@@ -100,8 +131,15 @@ impl NodeAgentService {
             let Ok((app, data)) = self.own_app(&app.id).await else {
                 continue;
             };
-            attempts.insert(k, (Instant::now(), app.running));
             let result = self.take_copy(&app, &data, app.running).await;
+            let failures = attempts.get(&k).map_or(0, |a| a.failures);
+            let attempt = Attempt {
+                at: Instant::now(),
+                was_running: app.running,
+                failures: if result.is_ok() { 0 } else { failures + 1 },
+                deployment: apps::deployment(&app),
+            };
+            attempts.insert(k, attempt);
             if let Err(e) = &result {
                 tracing::warn!(app = %app.id, "Could not copy app: {}", e);
             }
@@ -260,7 +298,13 @@ impl NodeAgentService {
         let part = dir.join(format!("{}.shared.part", copy.app_id));
         let result = async {
             let mut stream = self.fetch(&source).await?;
-            copies::write(&part, &mut stream, limit).await?;
+            let bytes = copies::write(&part, &mut stream, limit).await?;
+            // The node could have copied its own apps meanwhile
+            let others = copies::list(&dir).into_iter();
+            let others = others.filter(|c| key(c) != key(&copy)).map(|c| c.bytes);
+            if others.sum::<u64>() + bytes > limit {
+                return Err("The space for copies is used up".to_string());
+            }
             copies::keep(&dir, &part, &copy).map_err(|e| e.to_string())
         };
         let result = result.await;
@@ -526,6 +570,7 @@ impl NodeAgentService {
             created_ms,
             node_id: String::new(),
             failed_nodes: HashMap::new(),
+            empty: false,
             restore: Some(Restore {
                 id: now_ms(),
                 taken_ms: newest.taken_ms,
@@ -557,4 +602,46 @@ impl NodeAgentService {
 
 fn message(status: Status) -> String {
     status.message().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_copies_are_not_repeated_all_the_time() {
+        let app = App {
+            bundle: vec![1; 24],
+            running: true,
+            ..Default::default()
+        };
+        let is_due = |minutes: u64, failures, app: &App| {
+            let attempt = Attempt {
+                at: Instant::now() - Duration::from_secs(minutes * 60),
+                was_running: false,
+                failures,
+                deployment: "01".repeat(24),
+            };
+            attempt.is_due(app, COPY_INTERVAL)
+        };
+        assert!(!is_due(14, 0, &app));
+        assert!(is_due(15, 0, &app));
+        assert!(is_due(15, 1, &app));
+        assert!(!is_due(5 * 60, 2, &app));
+        assert!(is_due(6 * 60, 2, &app));
+
+        let stopped = App {
+            running: false,
+            ..app.clone()
+        };
+        assert!(!is_due(60, 0, &stopped));
+        assert!(is_due(60, 1, &stopped));
+
+        let updated = App {
+            bundle: vec![2; 24],
+            ..app
+        };
+        assert!(is_due(1, 2, &updated));
+        assert!(!is_due(1, 0, &updated));
+    }
 }

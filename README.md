@@ -201,7 +201,9 @@ With 2 nodes, run `node remove` for the old one before that, as described [below
 undergrid --node http://<NODE_IP>:7070 app start <app>
 undergrid --node http://<NODE_IP>:7070 app deploy path/to/folder --data last
 ```
-`--data fresh` starts empty and keeps the old copy, which is then called something like `pineventory@2026-12-30` in `app status`. Copies of removed apps use space until you delete them with `app forget <app>`.
+`--data fresh` starts empty, and refuses to start while the node still has older volumes of the app. It keeps the old copy, which is then called something like `pineventory@2026-12-30` in `app status`. Copies of removed apps use space until you delete them with `app forget <app>`. Machines that are off keep theirs, so run it again once they are on.
+
+If two copies of an app in a row fail, the node waits 6 hours or until the next deploy before it pauses the app again.
 
 Copies are not encrypted, so everyone with access to a node can read the data of all apps. After a change of the cluster token, removed apps can only be started with `app deploy --data last`.
 

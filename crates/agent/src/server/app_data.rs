@@ -18,7 +18,7 @@ use tonic::{Code, Request, Status, Streaming};
 use crate::{
     apps::{
         data::{self, AppData},
-        deployment, needs_restore,
+        deployment, needs_empty_check, needs_restore,
     },
     client::client_pool::Client,
     server::node_agent::NodeAgentService,
@@ -70,6 +70,9 @@ impl NodeAgentService {
         let (app, data) = self.app_here(id).await?;
         if needs_restore(&self.state.read().await.apps_dir(), &app) {
             return Err(failed("The data of the app is still being brought back"));
+        }
+        if needs_empty_check(&self.state.read().await.apps_dir(), &app) {
+            return Err(failed("The app has not started yet, check its status"));
         }
         Ok((app, data))
     }
