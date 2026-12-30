@@ -29,8 +29,8 @@ fn add(tar: &mut Builder<GzEncoder<Vec<u8>>>, dir: &Path, path: &Path) -> Result
     let source = dir.join(path);
     let error = |e| format!("Failed to read '{}': {}", source.display(), e);
     let metadata = fs::metadata(&source).map_err(error)?;
-    if is_socket(&metadata.file_type()) {
-        return Ok(());
+    if !metadata.is_dir() && !metadata.is_file() {
+        return Ok(()); // Sockets and pipes only work while their program runs
     }
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(&metadata, HeaderMode::Complete);
@@ -84,7 +84,7 @@ fn add_all(tar: &mut Builder<impl Write>, source: &Path, name: &Path) -> std::io
         |e: std::io::Error| std::io::Error::new(e.kind(), format!("'{}': {}", source.display(), e));
     let metadata = fs::symlink_metadata(source).map_err(error)?;
     let kind = metadata.file_type();
-    if is_socket(&kind) {
+    if !kind.is_dir() && !kind.is_file() && !kind.is_symlink() {
         return Ok(());
     }
     // The top folder itself can be a link
@@ -104,15 +104,6 @@ fn add_all(tar: &mut Builder<impl Write>, source: &Path, name: &Path) -> std::io
         add_all(tar, &source.join(&file), &name.join(&file))?;
     }
     Ok(())
-}
-
-/// Those only exist while their program runs
-fn is_socket(_kind: &fs::FileType) -> bool {
-    #[cfg(unix)]
-    let is_socket = std::os::unix::fs::FileTypeExt::is_socket(_kind);
-    #[cfg(not(unix))]
-    let is_socket = false;
-    is_socket
 }
 
 /// Can contain secrets, so other users cannot read it. The file must not exist yet
@@ -200,6 +191,12 @@ mod tests {
 
         #[cfg(unix)]
         let _socket = std::os::unix::net::UnixListener::bind(dir.join("config/socket")).unwrap();
+        #[cfg(unix)]
+        let pipe = std::process::Command::new("mkfifo")
+            .arg(dir.join("config/pipe"))
+            .status();
+        #[cfg(unix)]
+        assert!(pipe.unwrap().success());
         let paths = ["./config", ".env"].map(String::from);
         let bundle = bundle(&dir, &paths).unwrap();
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bundle[..]));
@@ -219,7 +216,8 @@ mod tests {
                 .any(|n| n.trim_end_matches('/') == "config/empty")
         );
         assert!(names.contains(&".env".to_string()));
-        assert!(!names.iter().any(|n| n.contains("socket")));
+        let is_special = |n: &String| n.contains("socket") || n.contains("pipe");
+        assert!(!names.iter().any(is_special));
         assert!(super::bundle(&dir, &["../app".to_string()]).is_err());
         assert!(super::bundle(&dir, &["missing".to_string()]).is_err());
 
@@ -241,6 +239,7 @@ mod tests {
         assert_eq!(fs::read(copy.join("config/run.sh")).unwrap(), b"#!/bin/sh");
         assert!(copy.join("config/empty").is_dir());
         assert!(!copy.join("config/socket").exists());
+        assert!(!copy.join("config/pipe").exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
