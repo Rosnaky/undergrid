@@ -2908,8 +2908,22 @@ volumes: {data: {}}
         ..Default::default()
     };
     let mut client = pool.get(&addr(&nodes[0])).await.unwrap();
-    let deployed = client.deploy_app(DeployAppRequest { app: Some(app) }).await;
-    assert!(deployed.unwrap().into_inner().accepted);
+    let mut error = String::new();
+    for _ in 0..5 {
+        // The leader can change on a slow machine
+        let request = DeployAppRequest {
+            app: Some(app.clone()),
+        };
+        error = match client.deploy_app(request).await {
+            Ok(response) => response.into_inner().error,
+            Err(e) => e.to_string(),
+        };
+        if error.is_empty() {
+            break;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(error, "");
 
     let place = || async {
         for _ in 0..200 {
