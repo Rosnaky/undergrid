@@ -3843,3 +3843,41 @@ async fn copies_are_shared_while_the_state_changes() {
     writer.abort();
     assert!(shared.is_ok(), "the state is locked forever");
 }
+
+#[tokio::test]
+async fn nodes_without_a_reachable_address_do_not_join() {
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    let pool = ClientPool::new(test_token());
+    let addr = format!("http://127.0.0.1:{}", a.port);
+
+    // Only the address that A knows about itself matters here
+    a.state.write().await.bind_address = "100.64.0.1".to_string();
+    let refused = agent::client::register_with_leader(&pool, &addr, &b.state).await;
+    assert!(refused.is_err());
+    assert!(get_peers(&a.state).await.is_empty());
+
+    a.state.write().await.bind_address = "127.0.0.1".to_string();
+    let joined = agent::client::register_with_leader(&pool, &addr, &b.state).await;
+    assert!(joined.unwrap().accepted);
+    assert_eq!(get_peers(&a.state).await.len(), 1);
+
+    // A node that lost its address does not start alone with the jobs of its cluster
+    let dir = temp_dir();
+    let start = |ip: &str| {
+        let orchestrator = Orchestrator::new(DrfScheduler);
+        let mut state = NodeState::new("C".into(), "c".into(), ip.into(), 1, orchestrator);
+        state.load(&dir).map(|()| state)
+    };
+    let mut c = start("100.64.0.3").unwrap();
+    let mut peer = make_peer("A", a.port);
+    peer.ip_address = "100.64.0.1".to_string();
+    c.raft.add_peer(peer);
+    c.save().unwrap();
+    assert!(start("127.0.0.1").is_err());
+    assert!(start("100.64.0.3").is_ok());
+
+    std::fs::remove_dir_all(dir).unwrap();
+    shutdown_node(a);
+    shutdown_node(b);
+}
