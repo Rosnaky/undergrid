@@ -272,8 +272,10 @@ impl NodeAgentService {
     }
 
     async fn ask_for_order(&self, pending: Option<CopyInfo>) -> Result<Option<Order>, Status> {
+        // Its lock would still be held while the copies are read
+        let node_id = self.state.read().await.raft.node_id.clone();
         let request = NextCopyRequest {
-            node_id: self.state.read().await.raft.node_id.clone(),
+            node_id,
             copies: Some(self.own_copies().await),
             pending,
         };

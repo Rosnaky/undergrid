@@ -3621,3 +3621,26 @@ volumes: {data: {}}
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_are_shared_while_the_state_changes() {
+    let state = start_node("node", allocate_port()).await;
+    let service = NodeAgentService::new(Arc::clone(&state.state), ClientPool::new(test_token()));
+    let writer = {
+        let state = Arc::clone(&state.state);
+        tokio::spawn(async move {
+            loop {
+                state.write().await.raft.last_heartbeat = Instant::now();
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let share = async {
+        for _ in 0..2000 {
+            service.share_copies().await;
+        }
+    };
+    let shared = tokio::time::timeout(Duration::from_secs(20), share).await;
+    writer.abort();
+    assert!(shared.is_ok(), "the state is locked forever");
+}
