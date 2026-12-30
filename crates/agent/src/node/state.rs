@@ -185,6 +185,10 @@ impl NodeState {
         self.app_locks.entry(id.to_string()).or_default().clone()
     }
 
+    pub fn all_app_locks(&self) -> Vec<Arc<Mutex<()>>> {
+        self.app_locks.values().cloned().collect()
+    }
+
     /// Whether the app does not recover on this node
     pub fn is_failing(&self, app_id: &str, node_id: &str) -> bool {
         let report = self.app_reports.get(app_id);

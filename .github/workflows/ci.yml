@@ -122,3 +122,88 @@ jobs:
           # An update keeps the options
           ./install.sh
           undergrid --node http://127.0.0.1:7070 app status
+          undergrid --node http://127.0.0.1:7070 node list
+
+  binaries:
+    name: Binaries (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    needs: [check, test]
+    strategy:
+      matrix:
+        include:
+          # Linked statically so that they run on every Linux version
+          - name: x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            programs: agent cli
+          - name: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            programs: agent cli
+          # The agent needs Linux
+          - name: cli-macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            programs: cli
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Protoc
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install protobuf
+          else
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+          fi
+
+      - name: Build
+        run: |
+          export UNDERGRID_VERSION=$(git rev-parse --short=12 HEAD)
+          for program in ${{ matrix.programs }}; do
+            cargo build --release --locked --target ${{ matrix.target }} -p "$program"
+            target/${{ matrix.target }}/release/"$program" --version
+          done
+          tar -czf undergrid-${{ matrix.name }}.tar.gz -C target/${{ matrix.target }}/release ${{ matrix.programs }}
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: undergrid-${{ matrix.name }}.tar.gz
+          path: undergrid-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    needs: [build, binaries]
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: undergrid-*.tar.gz
+          merge-multiple: true
+
+      - name: Publish the binaries for 'undergrid node update'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Running an older merge again must not make it the latest release
+          last=$(gh release view --json tagName --jq .tagName || true)
+          latest=true
+          if [ -n "$last" ] && ! git merge-base --is-ancestor "${last#build-}" HEAD; then
+            latest=false
+          fi
+          gh release create "build-$(git rev-parse --short=12 HEAD)" undergrid-*.tar.gz --target "$GITHUB_SHA" --notes "" --latest="$latest"

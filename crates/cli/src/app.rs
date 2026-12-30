@@ -98,8 +98,8 @@ struct AppDef {
     files: Vec<String>,
 }
 
-type Client = NodeAgentClient<InterceptedService<Channel, AddToken>>;
-type Error = Box<dyn std::error::Error>;
+pub type Client = NodeAgentClient<InterceptedService<Channel, AddToken>>;
+pub type Error = Box<dyn std::error::Error>;
 
 pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Result<(), Error> {
     match command {

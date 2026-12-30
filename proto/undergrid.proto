@@ -85,6 +85,7 @@ message PingRequest {
 message PingResponse {
     string node_id = 1;
     uint64 uptime_secs = 2;
+    string version = 3;
 }
 
 // Register
@@ -210,6 +211,24 @@ message ForgetNodeRequest {
 message ForgetNodeResponse {
     bool success = 1;
     string error = 2;
+}
+
+// Nodes
+
+message GetNodesRequest {}
+
+message GetNodesResponse {
+    repeated NodeInfo nodes = 1;
+}
+
+message UpdateNodeRequest {
+    // The latest release if not set
+    optional string commit = 1;
+}
+
+message UpdateNodeResponse {
+    // The node restarts with this version, not set if it already runs it
+    optional string version = 1;
 }
 
 // Submit Job Request
@@ -406,6 +425,8 @@ service NodeAgent {
     rpc AddPeer (AddPeerRequest) returns (AddPeerResponse);
     rpc RemovePeer (RemovePeerRequest) returns (RemovePeerResponse);
     rpc ForgetNode (ForgetNodeRequest) returns (ForgetNodeResponse);
+    rpc GetNodes (GetNodesRequest) returns (GetNodesResponse);
+    rpc UpdateNode (UpdateNodeRequest) returns (UpdateNodeResponse);
     rpc SubmitJob (SubmitJobRequest) returns (SubmitJobResponse);
     rpc DispatchTask (DispatchTaskRequest) returns (DispatchTaskResponse);
     rpc ReportTaskResult (ReportTaskResultRequest) returns (ReportTaskResultResponse);
