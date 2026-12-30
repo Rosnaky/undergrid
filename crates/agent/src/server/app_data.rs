@@ -200,7 +200,8 @@ impl NodeAgentService {
             created_ms: app.created_ms,
             deployment: deployment(&app),
         };
-        let result = match data.mark_spare(&app) {
+        let newest = self.newest_copy(&app).await.map_or(0, |(c, _)| c.taken_ms);
+        let result = match data.mark_spare(&app, Some(newest)) {
             Ok(()) => self.assign(assign).await,
             Err(e) => Err(failed(e)),
         };
@@ -272,7 +273,7 @@ impl NodeAgentService {
             return Err(failed(data::older_data(&volume)));
         }
 
-        data.mark_spare(&app).map_err(failed)?;
+        data.mark_spare(&app, None).map_err(failed)?;
         let result = self.receive_volumes(&app, &data, &mut stream, &tx).await;
         let cleaned = match &result {
             Err(_) if !has_copy => data.remove_volumes().await,

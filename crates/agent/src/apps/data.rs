@@ -154,12 +154,21 @@ impl AppData {
 
     /// Creation time of the app if its volumes here are only a spare copy
     pub fn spare(&self) -> Option<u64> {
-        fs::read_to_string(self.spare_marker()).ok()?.parse().ok()
+        let marker = fs::read_to_string(self.spare_marker()).ok()?;
+        marker.split_whitespace().next()?.parse().ok()
     }
 
-    pub fn mark_spare(&self, app: &App) -> Result<(), String> {
+    /// The spare volumes are newer than copies up to this time, None if they may be incomplete
+    pub fn spare_newer_than(&self) -> Option<u64> {
+        let marker = fs::read_to_string(self.spare_marker()).ok()?;
+        marker.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    pub fn mark_spare(&self, app: &App, newer_than: Option<u64>) -> Result<(), String> {
         fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
-        fs::write(self.spare_marker(), app.created_ms.to_string()).map_err(|e| e.to_string())
+        let newer_than = newer_than.map_or(String::new(), |t| format!(" {}", t));
+        let marker = format!("{}{}", app.created_ms, newer_than);
+        fs::write(self.spare_marker(), marker).map_err(|e| e.to_string())
     }
 
     pub fn unmark_spare(&self) -> Result<(), String> {

@@ -410,6 +410,8 @@ message NodeCopies {
     repeated CopyInfo copies = 1;
     uint64 limit_bytes = 2;
     map<string, string> errors = 3;
+    // On the disk, without the part that is left free for the apps
+    uint64 free_bytes = 4;
 }
 
 message NextCopyRequest {

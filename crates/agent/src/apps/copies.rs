@@ -81,7 +81,12 @@ pub fn next_order(
         let k = key(&copy);
         let old = own_copy(&k);
         let limit = own.limit_bytes + old.map_or(0, |c| c.bytes);
-        if used + copy.bytes <= limit {
+        // A pending copy is on the disk already, others need room next to the old one
+        let fits = |extra: u64| {
+            used + copy.bytes <= limit + extra
+                && (pending.is_some() || copy.bytes <= own.free_bytes + extra)
+        };
+        if fits(0) {
             if pending.is_some() {
                 return Some(Order::Keep(copy));
             }
@@ -115,7 +120,7 @@ pub fn next_order(
             std::cmp::Reverse((is_removed(other), holders(other), c.bytes))
         });
         let extra_bytes: u64 = extra.iter().map(|(c, _)| c.bytes).sum();
-        if used + copy.bytes <= limit + extra_bytes {
+        if fits(extra_bytes) {
             return Some(Order::Delete(extra.first()?.0.clone()));
         }
     }
@@ -149,16 +154,24 @@ pub fn list(dir: &Path) -> Vec<CopyInfo> {
         .collect()
 }
 
-/// Use a finished file as the copy of its app, and delete the older one
+/// Use a finished file as the copy of its app and delete the older ones, unless there is a newer one
 pub fn keep(dir: &Path, part: &Path, copy: &CopyInfo) -> io::Result<()> {
+    let mut others = list(dir);
+    others.retain(|c| key(c) == key(copy) && c.taken_ms != copy.taken_ms);
+    if others.iter().any(|c| c.taken_ms > copy.taken_ms) {
+        return fs::remove_file(part);
+    }
     fs::rename(part, path(dir, copy))?;
     fs::File::open(dir)?.sync_all()?;
-    for old in list(dir) {
-        if key(&old) == key(copy) && old.taken_ms != copy.taken_ms {
-            fs::remove_file(path(dir, &old))?;
-        }
+    for old in others {
+        fs::remove_file(path(dir, &old))?;
     }
     Ok(())
+}
+
+/// Space on the disk that copies can use
+pub fn usable_bytes(dir: &Path) -> u64 {
+    free_bytes(dir).map_or(0, |free| free.saturating_sub(MIN_FREE_BYTES))
 }
 
 fn free_bytes(dir: &Path) -> Result<u64, String> {
@@ -272,6 +285,7 @@ mod tests {
                 copies: copies.clone(),
                 limit_bytes: *limit_bytes,
                 errors: HashMap::new(),
+                free_bytes: 1000,
             };
             (id.to_string(), node)
         });
@@ -371,6 +385,17 @@ mod tests {
     }
 
     #[test]
+    fn copies_that_do_not_fit_on_the_disk_are_skipped() {
+        let mut nodes = cluster(&[
+            ("a", 100, vec![copy("x", 1, 50), copy("y", 1, 10)]),
+            ("b", 100, vec![]),
+        ]);
+        nodes.get_mut("b").unwrap().free_bytes = 20;
+        settle(&mut nodes, &live(&["x", "y"]));
+        assert_eq!(nodes["b"].copies, [copy("y", 1, 10)]);
+    }
+
+    #[test]
     fn a_new_copy_is_the_newest_even_if_the_clock_is_behind() {
         let nodes = cluster(&[
             ("a", 10, vec![copy("x", 100, 10)]),
@@ -407,6 +432,12 @@ mod tests {
         fs::write(path(&dir, &old), "old").unwrap();
         keep(&dir, &part, &new).unwrap();
         assert_eq!(list(&dir), std::slice::from_ref(&new));
+
+        // A slow download must not replace a newer copy
+        fs::write(&part, "old").unwrap();
+        keep(&dir, &part, &old).unwrap();
+        assert_eq!(list(&dir), std::slice::from_ref(&new));
+        assert!(!part.exists());
 
         let mut stream = read(&path(&dir, &new)).await.unwrap();
         assert_eq!(write(&part, &mut stream, 1000).await, Ok(bytes));

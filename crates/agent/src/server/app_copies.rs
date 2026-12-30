@@ -95,11 +95,20 @@ impl NodeAgentService {
 
     /// Copy the apps of this node that have no recent copy
     pub async fn copy_own_apps(&self, attempts: &mut Attempts, interval: Duration) {
+        // After a restart this node may not know yet that an app was recovered elsewhere
+        let Ok(response) = self.get_apps(Request::new(GetAppsRequest {})).await else {
+            return;
+        };
+        let known = response.into_inner().apps;
         let (own_apps, dir) = {
             let s = self.state.read().await;
+            let is_own = |app: &App| app.node_id == s.raft.node_id;
             let own = s.orchestrator.apps.values().filter(|app| {
+                let mut known = known.iter().filter_map(|k| k.app.as_ref());
                 // Do not replace a good copy with the data of a broken app
-                app.node_id == s.raft.node_id && !s.is_failing(&app.id, &app.node_id)
+                is_own(app)
+                    && known.any(|k| k.id == app.id && k.created_ms == app.created_ms && is_own(k))
+                    && !s.is_failing(&app.id, &app.node_id)
             });
             (own.cloned().collect::<Vec<_>>(), s.copies_dir())
         };
@@ -216,16 +225,8 @@ impl NodeAgentService {
     async fn keep_copy(&self, part: &std::path::Path, copy: CopyInfo) -> Result<(), String> {
         let dir = self.state.read().await.copies_dir();
         for _ in 0..MAX_ORDERS {
-            let order = match self.ask_for_order(Some(copy.clone())).await {
-                Ok(order) => order,
-                // Without a leader only the own copies are known
-                Err(_) => {
-                    let copies = self.own_copies().await;
-                    let nodes = HashMap::from([(String::new(), copies)]);
-                    copies::next_order("", &nodes, &Default::default(), Some(&copy))
-                }
-            };
-            match order {
+            let order = self.ask_for_order(Some(copy.clone())).await;
+            match order.map_err(message)? {
                 Some(Order::Keep(copy)) => {
                     tracing::info!(app = %copy.app_id, bytes = copy.bytes, "App copied");
                     copies::keep(&dir, part, &copy).map_err(|e| e.to_string())?;
@@ -264,10 +265,14 @@ impl NodeAgentService {
 
     async fn own_copies(&self) -> NodeCopies {
         let s = self.state.read().await;
+        let dir = s.copies_dir();
+        // It does not exist before the first copy
+        let _ = fs::create_dir_all(&dir);
         NodeCopies {
-            copies: copies::list(&s.copies_dir()),
+            copies: copies::list(&dir),
             limit_bytes: s.copy_limit,
             errors: s.copy_errors.clone(),
+            free_bytes: copies::usable_bytes(&dir),
         }
     }
 
@@ -307,6 +312,15 @@ impl NodeAgentService {
             if others.sum::<u64>() + bytes > limit {
                 return Err("The space for copies is used up".to_string());
             }
+            // The copies could have been deleted during the download
+            let response = self.get_apps(Request::new(GetAppsRequest {})).await;
+            let known = response.map_err(message)?.into_inner();
+            let is_live = (known.apps.iter().filter_map(|s| s.app.as_ref()))
+                .any(|a| (&a.id, a.created_ms) == (&copy.app_id, copy.created_ms));
+            let mut others = known.copies.iter().filter_map(|s| s.copy.as_ref());
+            if !is_live && !others.any(|c| key(c) == key(&copy)) {
+                return Err("The copy was deleted".to_string());
+            }
             copies::keep(&dir, &part, &copy).map_err(|e| e.to_string())
         };
         let result = result.await;
@@ -337,6 +351,13 @@ impl NodeAgentService {
         }
         if req.node_id != s.raft.node_id && !s.raft.is_peer_by_node_id(&req.node_id) {
             return Err(failed("This node is not in the cluster"));
+        }
+        // A node that was gone could have old data
+        if let Some(copy) = &req.pending {
+            let app = s.orchestrator.apps.get(&copy.app_id);
+            if app.is_none_or(|a| a.created_ms != copy.created_ms || a.node_id != req.node_id) {
+                return Err(failed("The app is not on this node anymore"));
+            }
         }
         // Copies may have been deleted under another leader
         if s.copies.term != s.raft.term {
@@ -412,29 +433,48 @@ impl NodeAgentService {
             return Ok(());
         }
         let data = self.app_data(&app.id).await;
+        // The wanted copy may have been replaced by a newer one
+        let wanted_ms = app.restore.unwrap_or_default().taken_ms;
+        let newest = self.newest_copy(app).await;
+        let newest = newest.filter(|(c, _)| c.taken_ms >= wanted_ms);
+        let newest_ms = newest.as_ref().map_or(wanted_ms, |(c, _)| c.taken_ms);
+        if data.spare() == Some(app.created_ms)
+            && data.spare_newer_than().is_some_and(|t| t >= newest_ms)
+        {
+            tracing::info!(app = %app.id, "Using the volumes from before the last move");
+            data.mark_restored(app)?;
+            return data.unmark_spare();
+        }
         data.make_room().await?;
 
-        let restore = app.restore.unwrap_or_default();
-        let is_copy = |c: &CopyInfo| {
-            (&c.app_id, c.created_ms, c.taken_ms) == (&app.id, app.created_ms, restore.taken_ms)
-        };
-        let dir = self.state.read().await.copies_dir();
-        let own = copies::list(&dir).into_iter().find(is_copy);
         tracing::info!(app = %app.id, "Bringing back the data from a copy");
-        if let Some(copy) = own {
-            let mut stream = copies::read(&copies::path(&dir, &copy))
-                .await
-                .map_err(|e| e.to_string())?;
-            return self.restore_from(&current, &data, &mut stream).await;
+        match newest.ok_or("No online machine has the copy")? {
+            (_, Some(source)) => {
+                let mut stream = self.fetch(&source).await?;
+                self.restore_from(&current, &data, &mut stream).await
+            }
+            (copy, None) => {
+                let dir = self.state.read().await.copies_dir();
+                let mut stream = copies::read(&copies::path(&dir, &copy))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.restore_from(&current, &data, &mut stream).await
+            }
         }
-        let response = self.get_apps(Request::new(GetAppsRequest {})).await;
-        let sources = response.map_err(message)?.into_inner().copies;
-        let source = sources
+    }
+
+    /// Newest copy of an app, without a source if it is on this node
+    pub(super) async fn newest_copy(&self, app: &App) -> Option<(CopyInfo, Option<CopySource>)> {
+        let own = copies::list(&self.state.read().await.copies_dir());
+        let known = self.get_apps(Request::new(GetAppsRequest {})).await;
+        let known = known.map_or(vec![], |r| r.into_inner().copies);
+        known
             .into_iter()
-            .find(|s| s.copy.as_ref().is_some_and(is_copy))
-            .ok_or("No online machine has the copy")?;
-        let mut stream = self.fetch(&source).await?;
-        self.restore_from(&current, &data, &mut stream).await
+            .filter_map(|s| Some((s.copy.clone()?, Some(s))))
+            .chain(own.into_iter().map(|c| (c, None)))
+            .filter(|(c, _)| (&c.app_id, c.created_ms) == (&app.id, app.created_ms))
+            // The last one wins if they are equal
+            .max_by_key(|(c, _)| c.taken_ms)
     }
 
     async fn restore_from(
@@ -444,7 +484,7 @@ impl NodeAgentService {
         stream: &mut (impl Stream<Item = Result<VolumeData, Status>> + Unpin),
     ) -> Result<(), String> {
         // The volumes are worthless until all of them are complete
-        data.mark_spare(app)?;
+        data.mark_spare(app, None)?;
         let result = async {
             let Part::App(_) = next_part(stream).await? else {
                 return Err("The copy is damaged".to_string());
@@ -465,9 +505,12 @@ impl NodeAgentService {
     pub(super) async fn remove(&self, req: RemoveAppRequest) -> Result<(), Status> {
         let _lock = self.lock_app(&req.app_id).await?;
         let (app, data) = self.app_here(&req.app_id).await?;
-        // Its copy still exists, and the volumes are not complete
+        // Its copy still exists
         let is_restoring = apps::needs_restore(&self.state.read().await.apps_dir(), &app);
-        if !is_restoring && !req.keep_volumes {
+        let is_incomplete = data.spare().is_some() && data.spare_newer_than().is_none();
+        // They are from before the restore, and could be newer than the copy
+        let keep_volumes = req.keep_volumes || (is_restoring && !is_incomplete);
+        if !is_restoring && !keep_volumes {
             let copied = async {
                 data.stop().await?;
                 self.take_copy(&app, &data, false).await
@@ -493,7 +536,7 @@ impl NodeAgentService {
             return Err(failed(e));
         }
         self.state.write().await.app_reports.remove(&app.id);
-        if req.keep_volumes {
+        if keep_volumes {
             return Ok(());
         }
         // Until this node knows, it would start the app again without its data
@@ -534,6 +577,12 @@ impl NodeAgentService {
                 }
                 _ => {}
             }
+            let is_known = |id| s.copies.term == s.raft.term && s.copies.nodes.contains_key(id);
+            if !s.raft.peers.iter().all(|p| is_known(&p.node_id)) {
+                return Err(Status::unavailable(
+                    "Not all machines have told the leader about their copies yet, try again in a minute",
+                ));
+            }
             (old, s.copy_sources())
         };
         let created_ms = old.as_ref().map_or(req.created_ms, |a| a.created_ms);
@@ -543,9 +592,7 @@ impl NodeAgentService {
             .filter(|(c, _)| c.app_id == req.app_id && c.created_ms == created_ms)
             .collect();
         let Some((newest, source)) = sources.iter().max_by_key(|(c, _)| c.taken_ms) else {
-            return Err(failed(
-                "No online machine has a copy of this app. After a change of leader, try again in a minute",
-            ));
+            return Err(failed("No online machine has a copy of this app"));
         };
 
         let settings = match (&old, req.app) {
