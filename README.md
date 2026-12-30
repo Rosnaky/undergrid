@@ -101,6 +101,8 @@ cargo run -p cli -- --node http://<NODE_IP>:<PORT> app logs <app> [service]
 
 Deploy again to update an app. This also pulls new images. `app stop`, `app start` and `app remove` do what they say, and the volumes stay on the node. An app also stays on its node when that node goes offline, since its data is there.
 
+A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
+
 ## Architecture
 Nodes talk to each other over gRPC, with the message and service definitions in `proto/undergrid.proto`.
 

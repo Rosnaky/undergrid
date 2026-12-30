@@ -2711,6 +2711,12 @@ services:
     command: [sleep, '1000']
     restart: always
     depends_on: {once: {condition: service_completed_successfully}}
+  sick:
+    image: alpine:latest
+    init: true
+    command: [sleep, '1000']
+    restart: always
+    healthcheck: {test: 'false', interval: 1s, retries: 1}
 ";
     let deployed = client.deploy_app(app(compose)).await.unwrap().into_inner();
     assert!(deployed.accepted, "{}", deployed.error);
@@ -2733,6 +2739,14 @@ services:
         .into_inner()
         .logs;
     assert!(logs.contains("hello"), "{}", logs);
+
+    let sick_restarted = |s: &mesh::undergrid::AppStatus| {
+        s.report.as_ref().is_some_and(|r| {
+            let restarts = |name| r.services.iter().any(|s| s.name == name && s.restarts > 0);
+            restarts("sick") && !restarts("web")
+        })
+    };
+    assert!(wait_for_app(&mut client, sick_restarted).await);
 
     let project = format!("undergrid-{}-test", node.port);
     let web_container = || {
