@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Instant};
 
+use mesh::undergrid::AppendEntriesRequest;
 use raft::{RaftMessage, Role};
 use runtime::task::TaskSpec;
 use tokio::sync::RwLock;
@@ -123,30 +124,28 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
         }
 
         // Send heartbeat requests
-        let (heartbeat_msgs, data_version) = {
+        let (addrs, request) = {
             let s = state.read().await;
             // A new term may have started since the check
             if !matches!(s.raft.role, Role::Leader) {
                 return;
             }
-            let msgs = s
-                .raft
-                .peers
-                .iter()
-                .map(|peer| (peer.addr().clone(), s.raft.term, s.raft.node_id.clone()))
-                .collect::<Vec<_>>();
-            (msgs, s.raft.data_version)
+            let addrs: Vec<String> = s.raft.peers.iter().map(|peer| peer.addr()).collect();
+            let request = AppendEntriesRequest {
+                term: s.raft.term,
+                leader_id: s.raft.node_id.clone(),
+                data_version: Some(s.raft.data_version.into()),
+                members: s.members(),
+            };
+            (addrs, request)
         };
 
         let mut heartbeat_futures = vec![];
-        for (addr, term, leader_id) in heartbeat_msgs {
-            let to = addr.clone();
-            let pool = pool.clone();
+        for addr in addrs {
+            let (pool, request) = (pool.clone(), request.clone());
             heartbeat_futures.push(tokio::spawn(async move {
-                (
-                    to.clone(),
-                    send_append_entries(&pool, &to, leader_id, term, data_version).await,
-                )
+                let result = send_append_entries(&pool, &addr, request).await;
+                (addr, result)
             }));
         }
 

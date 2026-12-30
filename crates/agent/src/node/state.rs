@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mesh::undergrid::{AppReport, JobSnapshot, ReplicateJobsRequest};
-use raft::{DataVersion, RaftNode};
+use mesh::undergrid::{AppReport, JobSnapshot, NodeInfo, ReplicateJobsRequest, ResourceSnapshot};
+use raft::{DataVersion, RaftNode, Role};
 use runtime::job::Job;
 use scheduler::NodeResources;
 use tokio::time::Instant;
@@ -24,7 +24,7 @@ pub struct NodeState {
     pub synced: bool,                            // has the leader's jobs and apps
     pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
     pub replicating: HashSet<String>,            // node_ids being updated
-    pub cluster_id: Option<String>,
+    cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
     storage: Option<Storage>,
@@ -63,6 +63,7 @@ impl NodeState {
     pub fn load(&mut self, dir: &Path) -> io::Result<()> {
         let (storage, jobs) = Storage::open(dir, self.port, &mut self.raft)?;
         if let Some(request) = jobs {
+            self.cluster_id = Some(request.cluster_id).filter(|id| !id.is_empty());
             let jobs = request
                 .jobs
                 .into_iter()
@@ -80,8 +81,54 @@ impl NodeState {
         self.data_dir.join(format!("apps-{}", self.port))
     }
 
+    /// Nodes with jobs of another cluster must not join, one side would lose them
+    pub fn cluster_id(&self) -> Option<&String> {
+        self.cluster_id
+            .as_ref()
+            .filter(|_| self.raft.data_version.index > 0 || !self.raft.peers.is_empty())
+    }
+
+    /// Returns false if this node belongs to another cluster
+    pub fn enter_cluster(&mut self, id: &str) -> bool {
+        if id.is_empty() {
+            return true;
+        }
+        if self.cluster_id().is_some_and(|own| own != id) {
+            return false;
+        }
+        self.cluster_id = Some(id.to_string());
+        true
+    }
+
+    pub fn node_info(&self) -> NodeInfo {
+        NodeInfo {
+            node_id: self.raft.node_id.clone(),
+            hostname: self.hostname.clone(),
+            ip_address: self.bind_address.clone(),
+            port: self.port as u32,
+            resources: self.last_snapshot.as_ref().map(ResourceSnapshot::from),
+        }
+    }
+
+    /// All peers and this node
+    pub fn members(&self) -> Vec<NodeInfo> {
+        self.raft
+            .peers
+            .iter()
+            .map(NodeInfo::from)
+            .chain([self.node_info()])
+            .collect()
+    }
+
     /// Must succeed before other nodes rely on the state
     pub fn save(&mut self) -> io::Result<()> {
+        // The first job or app starts a cluster
+        if self.cluster_id.is_none()
+            && self.raft.data_version.index > 0
+            && matches!(self.raft.role, Role::Leader)
+        {
+            self.cluster_id = Some(uuid::Uuid::new_v4().to_string());
+        }
         // Taken out so that the jobs can be read
         let Some(mut storage) = self.storage.take() else {
             return Ok(());
@@ -103,6 +150,7 @@ impl NodeState {
                 .map(JobSnapshot::from)
                 .collect(),
             apps: self.orchestrator.apps.values().cloned().collect(),
+            cluster_id: self.cluster_id.clone().unwrap_or_default(),
         }
     }
 

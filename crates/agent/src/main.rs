@@ -10,7 +10,7 @@ use agent::{
     config::NodeConfig,
     defines::MAX_MESSAGE_BYTES,
     node::{
-        discovery::{discover_tailnet, poll_tailnet, rejoin},
+        discovery::{discover_tailnet, poll_tailnet, rejoin, rejoin_without_leader},
         runner::{handle_orchestrator_tick, handle_raft_tick},
         state::NodeState,
         tailscale,
@@ -162,6 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         poll_tailnet(Arc::clone(&state), Arc::clone(&client_pool));
     }
     state.write().await.raft.last_heartbeat = Instant::now();
+    rejoin_without_leader(Arc::clone(&state), Arc::clone(&client_pool));
 
     tokio::spawn(run_apps(Arc::clone(&state), token));
 

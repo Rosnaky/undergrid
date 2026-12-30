@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration, time::Instant};
+use std::{sync::Arc, time::Duration};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::RwLock;
@@ -9,28 +9,26 @@ use crate::{
 };
 
 const TAILNET_POLL: Duration = Duration::from_secs(10);
+const REJOIN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Register with the node at `addr` and add every peer it knows
 async fn join(client_pool: &ClientPool, addr: &str, state: &Arc<RwLock<NodeState>>) -> bool {
     match register_with_leader(client_pool, addr, state).await {
-        Ok(resp) if resp.accepted => {
+        Ok(resp) => {
             let mut s = state.write().await;
+            if !resp.accepted || !s.enter_cluster(&resp.cluster_id) {
+                tracing::warn!(
+                    addr,
+                    "Not joining, both nodes have jobs or apps of different clusters. \
+                     See 'Joining two clusters' in the README"
+                );
+                return false;
+            }
             for peer in resp.peers {
-                s.raft.add_peer(raft::Peer {
-                    node_id: peer.node_id,
-                    hostname: peer.hostname,
-                    ip_address: peer.ip_address,
-                    port: peer.port,
-                    last_seen: Instant::now(),
-                    status: raft::Status::Operational,
-                });
+                s.raft.add_peer(peer.into());
             }
             tracing::info!(addr, "Joined node");
             true
-        }
-        Ok(_) => {
-            tracing::warn!(addr, "Peer rejected registration");
-            false
         }
         Err(e) => {
             tracing::debug!(addr, "No agent reachable: {}", e);
@@ -39,18 +37,32 @@ async fn join(client_pool: &ClientPool, addr: &str, state: &Arc<RwLock<NodeState
     }
 }
 
-/// Join the nodes that were in the cluster before a restart
+/// One at a time, so that a new node cannot enter two clusters at once
+async fn join_all(client_pool: &ClientPool, addrs: Vec<String>, state: &Arc<RwLock<NodeState>>) {
+    for addr in addrs {
+        join(client_pool, &addr, state).await;
+    }
+}
+
+/// Join the known nodes again
 pub async fn rejoin(state: &Arc<RwLock<NodeState>>, client_pool: &ClientPool) {
-    let addrs: Vec<String> = {
+    let addrs = {
         let s = state.read().await;
         s.raft.peers.iter().map(raft::Peer::addr).collect()
     };
-    let mut joins = tokio::task::JoinSet::new();
-    for addr in addrs {
-        let (state, pool) = (state.clone(), client_pool.clone());
-        joins.spawn(async move { join(&pool, &addr, &state).await });
-    }
-    joins.join_all().await;
+    join_all(client_pool, addrs, state).await;
+}
+
+/// The cluster drops nodes that are offline or asleep for a while
+pub fn rejoin_without_leader(state: Arc<RwLock<NodeState>>, client_pool: Arc<ClientPool>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(REJOIN_INTERVAL).await;
+            if state.read().await.raft.leader_id.is_none() {
+                rejoin(&state, &client_pool).await;
+            }
+        }
+    });
 }
 
 /// Join agents on online Tailscale machines using the same port
@@ -73,12 +85,7 @@ pub async fn discover_tailnet(state: &Arc<RwLock<NodeState>>, client_pool: &Clie
             .collect()
     };
 
-    let mut joins = tokio::task::JoinSet::new();
-    for addr in new_addrs {
-        let (state, pool) = (state.clone(), client_pool.clone());
-        joins.spawn(async move { join(&pool, &addr, &state).await });
-    }
-    joins.join_all().await;
+    join_all(client_pool, new_addrs, state).await;
 }
 
 pub fn poll_tailnet(state: Arc<RwLock<NodeState>>, client_pool: Arc<ClientPool>) {

@@ -650,6 +650,19 @@ fn add_peer_updates_a_changed_address() {
 }
 
 #[test]
+fn set_members_follows_the_leaders_list() {
+    let mut n = node("A", vec![peer("B", "B", 1), peer("dead", "dead", 2)]);
+    n.set_members(vec![
+        peer("A", "A", 0),
+        peer("B", "B", 5),
+        peer("C", "C", 3),
+    ]);
+    let ids: Vec<_> = n.peers.iter().map(|p| p.node_id.as_str()).collect();
+    assert_eq!(ids, ["B", "C"]);
+    assert_eq!(n.peers[0].port, 5);
+}
+
+#[test]
 fn add_peer_rejects_self() {
     let mut n = node("A", vec![]);
     n.add_peer(peer("A", "A", 0));
