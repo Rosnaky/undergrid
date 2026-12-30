@@ -18,7 +18,7 @@ const STABLE_SECS: u64 = 25;
 
 #[derive(Subcommand)]
 pub enum NodeCommands {
-    /// Show all nodes and their versions
+    /// Show all nodes with their versions and IDs
     List,
     /// Update a node, or all nodes one after another, to the latest release
     Update {
@@ -48,7 +48,10 @@ pub async fn run(
                     Some(p) => format!("version {}", p.version),
                     None => "offline".to_string(),
                 };
-                println!("{} ({}): {}", node.hostname, node.ip_address, state);
+                println!(
+                    "{} ({}): {}, ID {}",
+                    node.hostname, node.ip_address, state, node.node_id
+                );
             }
         }
         NodeCommands::Update { node: name, commit } => {
