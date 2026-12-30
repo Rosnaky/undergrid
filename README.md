@@ -48,7 +48,9 @@ With `--commit` they get the version of that commit instead of the latest one, f
 
 Nodes are updated one after another, and running apps are not stopped. If a new version does not work, the bootloader goes back to the old one and the remaining nodes are not updated. A node that is running a task refuses, so try again later.
 
-There are only releases for x86-64. On other machines, or to install your own changes, run `./install.sh` in the repository again. It keeps the options of the last install. Nodes from before this command existed also need that once.
+There are releases for Linux on x86-64 (Intel and AMD) and ARM64, like a Raspberry Pi or a Linux VM on an Apple silicon Mac. The agent does not run on macOS itself, but each release also has the command line tool for it, `undergrid-cli-macos-aarch64.tar.gz`. With both kinds of processors in a cluster, the images of your apps have to support both.
+
+To install your own changes, run `./install.sh` in the repository again. It keeps the options of the last install. Nodes from before this command existed also need that once.
 
 ### Adding a machine
 From a fresh Ubuntu, Debian or WSL to a node of your cluster. On WSL, first put `systemd=true` under `[boot]` in `/etc/wsl.conf` and run `wsl --shutdown` in Windows.
