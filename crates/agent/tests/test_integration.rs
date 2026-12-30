@@ -2809,7 +2809,13 @@ async fn follower_is_synced_once_it_has_the_leaders_version() {
     let addr = format!("http://127.0.0.1:{}", follower.port);
     let newer = raft::DataVersion { term: 1, index: 5 };
 
-    agent::client::send_append_entries(&pool, &addr, "A".to_string(), 1, newer)
+    let request = mesh::undergrid::AppendEntriesRequest {
+        term: 1,
+        leader_id: "A".to_string(),
+        data_version: Some(newer.into()),
+        members: vec![],
+    };
+    agent::client::send_append_entries(&pool, &addr, request)
         .await
         .unwrap();
     // Its apps may have moved to another node
@@ -2832,4 +2838,82 @@ async fn follower_is_synced_once_it_has_the_leaders_version() {
 
     shutdown_node(leader);
     shutdown_node(follower);
+}
+
+#[tokio::test]
+async fn dropped_node_rejoins_and_forgets_dead_members() {
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    let c = start_node("C", allocate_port()).await;
+    let pool = ClientPool::new(test_token());
+    // The cluster dropped C while it was asleep
+    wire_peers(&[&a, &b]).await;
+    run_raft_ticks(&[&a.state, &b.state], &pool, Duration::from_secs(3)).await;
+    {
+        let mut s = c.state.write().await;
+        s.raft.add_peer(make_peer("A", a.port));
+        s.raft.add_peer(make_peer("dead", allocate_port()));
+    }
+
+    agent::node::discovery::rejoin(&c.state, &pool).await;
+    let states = [&a.state, &b.state, &c.state];
+    run_raft_ticks(&states, &pool, Duration::from_secs(3)).await;
+
+    assert!(all_agree_on_leader(&states).await);
+    for state in states {
+        let peers = get_peers(state).await;
+        assert_eq!(peers.len(), 2, "{:?}", peers);
+        assert!(peers.iter().all(|p| p.node_id != "dead"));
+    }
+
+    shutdown_node(a);
+    shutdown_node(b);
+    shutdown_node(c);
+}
+
+#[tokio::test]
+async fn nodes_with_jobs_of_different_clusters_do_not_join() {
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    let new = start_node("C", allocate_port()).await;
+    let pool = ClientPool::new(test_token());
+    for (node, job) in [(&a, "job-a"), (&b, "job-b")] {
+        run_raft_ticks(&[&node.state], &pool, Duration::from_millis(1200)).await;
+        let mut s = node.state.write().await;
+        submit_tasks_to_orchestrator(&mut s, job, vec![make_proto_task("a", vec![])]);
+        s.raft.bump_data_version();
+        s.save().unwrap();
+    }
+    let known = |node: &TestNode, id: &str, port: u16| {
+        let (state, peer) = (node.state.clone(), make_peer(id, port));
+        async move { state.write().await.raft.add_peer(peer) }
+    };
+
+    // Neither side adds the other one
+    known(&b, "A", a.port).await;
+    agent::node::discovery::rejoin(&b.state, &pool).await;
+    assert!(get_peers(&a.state).await.is_empty());
+
+    // A new node joins only the first of the two
+    known(&new, "A", a.port).await;
+    known(&new, "B", b.port).await;
+    agent::node::discovery::rejoin(&new.state, &pool).await;
+    assert_eq!(get_peers(&a.state).await.len(), 1);
+    assert_eq!(get_peers(&b.state).await.len(), 1);
+
+    let s = a.state.read().await;
+    assert!(s.orchestrator.get_job_status("job-a").is_some());
+    let mut foreign = b.state.read().await.jobs_request();
+    foreign.term = 99;
+    drop(s);
+    let addr = format!("http://127.0.0.1:{}", a.port);
+    assert!(
+        agent::client::replicate_jobs(&pool, &addr, foreign)
+            .await
+            .is_err()
+    );
+
+    shutdown_node(a);
+    shutdown_node(b);
+    shutdown_node(new);
 }

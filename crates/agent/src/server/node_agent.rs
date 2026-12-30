@@ -9,10 +9,10 @@ use mesh::undergrid::{
     AppendEntriesResponse, ChangeAppRequest, ChangeAppResponse, DeployAppRequest,
     DispatchTaskRequest, DispatchTaskResponse, ForgetNodeRequest, ForgetNodeResponse,
     GetAppLogsRequest, GetAppLogsResponse, GetAppsRequest, GetAppsResponse, GetJobStatusRequest,
-    GetJobStatusResponse, HeartbeatRequest, HeartbeatResponse, NodeInfo, PingRequest, PingResponse,
+    GetJobStatusResponse, HeartbeatRequest, HeartbeatResponse, PingRequest, PingResponse,
     RegisterRequest, RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest,
-    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, ResourceSnapshot,
-    SubmitJobRequest, SubmitJobResponse, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
+    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, SubmitJobRequest,
+    SubmitJobResponse, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
 };
 use raft::{DataVersion, RaftMessage, Role};
 use runtime::{
@@ -160,34 +160,16 @@ impl NodeAgent for NodeAgentService {
 
         let (existing_peers, peer_list) = {
             let mut state = self.state.write().await;
+            if !state.enter_cluster(&req.cluster_id) {
+                return Ok(Response::new(RegisterResponse {
+                    accepted: false,
+                    cluster_id: state.cluster_id().cloned().unwrap_or_default(),
+                    ..Default::default()
+                }));
+            }
             let existing_peers = state.raft.peers.clone();
-            state.raft.add_peer(raft::Peer {
-                node_id: node_info.node_id.clone(),
-                hostname: node_info.hostname.clone(),
-                ip_address: node_info.ip_address.clone(),
-                port: node_info.port,
-                last_seen: Instant::now(),
-                status: raft::Status::Operational,
-            });
-
-            let mut peer_list: Vec<NodeInfo> = existing_peers
-                .iter()
-                .map(|p| NodeInfo {
-                    node_id: p.node_id.clone(),
-                    hostname: p.hostname.clone(),
-                    ip_address: p.ip_address.clone(),
-                    port: p.port,
-                    resources: None,
-                })
-                .collect();
-            // Include self
-            peer_list.push(NodeInfo {
-                node_id: state.raft.node_id.clone(),
-                hostname: state.hostname.clone(),
-                ip_address: state.bind_address.clone(),
-                port: state.port as u32,
-                resources: state.last_snapshot.as_ref().map(ResourceSnapshot::from),
-            });
+            let peer_list = state.members();
+            state.raft.add_peer(node_info.clone().into());
             (existing_peers, peer_list)
         };
 
@@ -203,7 +185,7 @@ impl NodeAgent for NodeAgentService {
 
         Ok(Response::new(RegisterResponse {
             accepted: true,
-            cluster_id: state.cluster_id.clone().unwrap_or_default(),
+            cluster_id: state.cluster_id().cloned().unwrap_or_default(),
             leader_id: state.raft.node_id.clone(),
             peers: peer_list,
         }))
@@ -289,9 +271,15 @@ impl NodeAgent for NodeAgentService {
         if matches!(
             resp,
             RaftMessage::AppendEntriesResponse { success: true, .. }
-        ) && req.data_version.is_some_and(|v| data_version >= v.into())
-        {
-            state.synced = true;
+        ) {
+            if req.data_version.is_some_and(|v| data_version >= v.into()) {
+                state.synced = true;
+            }
+            if !req.members.is_empty() {
+                state
+                    .raft
+                    .set_members(req.members.into_iter().map(Into::into).collect());
+            }
         }
         state.save().map_err(save_failed)?;
 
@@ -328,6 +316,9 @@ impl NodeAgent for NodeAgentService {
         let apps = req.apps;
 
         let mut state = self.state.write().await;
+        if !state.enter_cluster(&req.cluster_id) {
+            return Err(Status::failed_precondition("Belongs to another cluster"));
+        }
         let from_leader = matches!(
             state
                 .raft
@@ -359,21 +350,12 @@ impl NodeAgent for NodeAgentService {
             .peer_node_info
             .ok_or_else(|| Status::invalid_argument("Missing peer_node_info"))?;
 
-        let resp = state.raft.handle_add_peer_request(raft::Peer {
-            node_id: peer_info.node_id.clone(),
-            hostname: peer_info.hostname,
-            ip_address: peer_info.ip_address,
-            port: peer_info.port,
-            last_seen: Instant::now(),
-            status: raft::Status::Operational,
-        });
+        let node_id = peer_info.node_id.clone();
+        let resp = state.raft.handle_add_peer_request(peer_info.into());
 
         drop(state);
 
-        tracing::info!(
-            node_id = peer_info.node_id,
-            "Received request to add peer node"
-        );
+        tracing::info!(node_id, "Received request to add peer node");
 
         match resp {
             RaftMessage::AddPeerResponse { success } => {

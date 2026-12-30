@@ -132,6 +132,15 @@ impl RaftNode {
         }
     }
 
+    /// Follow the leader's list, so that all nodes count the same majority
+    pub fn set_members(&mut self, members: Vec<Peer>) {
+        self.peers
+            .retain(|p| members.iter().any(|m| m.node_id == p.node_id));
+        for member in members {
+            self.add_peer(member);
+        }
+    }
+
     pub fn remove_peer(&mut self, peer_node_id: &str) {
         self.peers.retain(|p| p.node_id != peer_node_id);
     }
@@ -184,6 +193,7 @@ impl RaftNode {
 
     pub fn start_election(&mut self) -> Vec<RaftMessage> {
         self.role = Role::Candidate;
+        self.leader_id = None;
         self.term += 1;
         self.voted_for = Some(self.node_id.clone());
         self.votes_received.clear();

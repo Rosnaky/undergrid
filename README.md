@@ -36,6 +36,9 @@ The node listens only on the machine's Tailscale address, so it is not reachable
 
 Without Tailscale the node listens on `127.0.0.1`. This is handy for trying several nodes on one machine, each on its own port. To use another network, pass this machine's address on it with `--bind <IP>`. Such nodes find each other over mDNS.
 
+### Joining two clusters
+Two nodes that both have jobs or apps from before do not join, since one side would lose them. To join anyway, choose the node whose jobs and apps you can lose, stop its agent, delete `jobs-<PORT>.bin` and `raft-<PORT>.json` in its `~/.undergrid`, and start it again. The volumes of its apps are kept.
+
 ## Submitting a job
 A job is a TOML file listing Docker tasks and what each one needs. Tasks with `depends_on` wait for their dependencies to finish; everything else runs in parallel across the cluster.
 ```toml

@@ -45,13 +45,8 @@ pub async fn register_with_leader(
     let s = state.read().await;
 
     let request = RegisterRequest {
-        node_info: Some(NodeInfo {
-            node_id: s.raft.node_id.clone(),
-            hostname: s.hostname.clone(),
-            ip_address: s.bind_address.clone(),
-            port: s.port as u32,
-            resources: s.last_snapshot.as_ref().map(ResourceSnapshot::from),
-        }),
+        node_info: Some(s.node_info()),
+        cluster_id: s.cluster_id().cloned().unwrap_or_default(),
     };
 
     // Release read
@@ -117,17 +112,9 @@ pub async fn send_vote_request(
 pub async fn send_append_entries(
     pool: &ClientPool,
     addr: &str,
-    leader_id: String,
-    term: u64,
-    data_version: raft::DataVersion,
+    request: AppendEntriesRequest,
 ) -> Result<AppendEntriesResponse, ClientError> {
     let mut client = pool.get(addr).await?;
-
-    let request = AppendEntriesRequest {
-        term,
-        leader_id,
-        data_version: Some(data_version.into()),
-    };
 
     raft_rpc(client.append_entries(request)).await
 }

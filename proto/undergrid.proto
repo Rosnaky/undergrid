@@ -91,6 +91,7 @@ message PingResponse {
 
 message RegisterRequest {
     NodeInfo node_info = 1;
+    string cluster_id = 2;
 }
 
 message RegisterResponse {
@@ -132,6 +133,8 @@ message AppendEntriesRequest {
     uint64 term = 1;
     string leader_id = 2;
     DataVersion data_version = 3;
+    // All nodes of the cluster
+    repeated NodeInfo members = 4;
 }
 
 message AppendEntriesResponse {
@@ -170,6 +173,7 @@ message ReplicateJobsRequest {
     DataVersion data_version = 3;
     repeated JobSnapshot jobs = 4;
     repeated App apps = 5;
+    string cluster_id = 6;
 }
 
 message ReplicateJobsResponse {

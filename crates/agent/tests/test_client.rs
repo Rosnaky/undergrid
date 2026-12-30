@@ -50,6 +50,7 @@ async fn register_adds_peer() {
 
     let resp = service
         .register(Request::new(RegisterRequest {
+            cluster_id: String::new(),
             node_info: Some(NodeInfo {
                 node_id: "joiner-1".to_string(),
                 hostname: "host-2".to_string(),
@@ -76,6 +77,7 @@ async fn register_returns_peer_list() {
     // Add first peer
     service
         .register(Request::new(RegisterRequest {
+            cluster_id: String::new(),
             node_info: Some(NodeInfo {
                 node_id: "node-2".to_string(),
                 hostname: "host-2".to_string(),
@@ -90,6 +92,7 @@ async fn register_returns_peer_list() {
     // Add second peer — should get first peer in response
     let resp = service
         .register(Request::new(RegisterRequest {
+            cluster_id: String::new(),
             node_info: Some(NodeInfo {
                 node_id: "node-3".to_string(),
                 hostname: "host-3".to_string(),
@@ -113,7 +116,7 @@ async fn register_rejects_missing_node_info() {
     let service = NodeAgentService::new(state, ClientPool::new(test_token()));
 
     let result = service
-        .register(Request::new(RegisterRequest { node_info: None }))
+        .register(Request::new(RegisterRequest::default()))
         .await;
 
     assert!(result.is_err());
@@ -171,6 +174,7 @@ async fn append_entries_accepted() {
             leader_id: "leader-1".to_string(),
             term: 1,
             data_version: None,
+            members: vec![],
         }))
         .await
         .unwrap()
@@ -195,6 +199,7 @@ async fn append_entries_rejected_stale_term() {
             leader_id: "old-leader".to_string(),
             term: 3,
             data_version: None,
+            members: vec![],
         }))
         .await
         .unwrap()
