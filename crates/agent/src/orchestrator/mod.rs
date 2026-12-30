@@ -220,12 +220,14 @@ impl Orchestrator {
             task.state = if success {
                 TaskState::Completed { output, duration }
             } else {
+                let error = format!(
+                    "exit code {}: {}",
+                    output.exit_code,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
                 TaskState::Failed {
-                    error: format!(
-                        "exit code {}: {}",
-                        output.exit_code,
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
+                    // All jobs must fit in one message
+                    error: error.chars().take(500).collect(),
                     duration,
                 }
             }
@@ -504,11 +506,7 @@ impl Orchestrator {
             .tasks
             .iter()
             .filter_map(|(id, task)| match &task.state {
-                TaskState::Failed { error, .. } => Some(format!(
-                    "{}: {}",
-                    id,
-                    error.chars().take(500).collect::<String>()
-                )),
+                TaskState::Failed { error, .. } => Some(format!("{}: {}", id, error)),
                 _ => None,
             })
             .collect();
