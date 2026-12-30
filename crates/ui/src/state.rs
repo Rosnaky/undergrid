@@ -1,0 +1,407 @@
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use cli::Error;
+use eframe::egui::{self, Color32, RichText};
+use mesh::auth::Token;
+
+use crate::{
+    net::{Net, Snapshot, Target, UpdateSender, load},
+    pages::{self, app::AppPage},
+};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
+pub const GOOD: Color32 = Color32::from_rgb(90, 180, 110);
+pub const BAD: Color32 = Color32::from_rgb(225, 95, 85);
+pub const WAITING: Color32 = Color32::from_rgb(220, 165, 60);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page {
+    Machines,
+    Apps,
+    Jobs,
+}
+
+/// Something that runs in the background, shown at the bottom
+pub struct Task {
+    id: u64,
+    title: String,
+    line: String,
+    result: Option<bool>,
+}
+
+pub type Action = Box<dyn FnOnce(&mut State)>;
+
+/// A question before something is changed
+pub struct Question {
+    pub title: String,
+    pub text: String,
+    pub answers: Vec<(String, Action)>,
+}
+
+pub struct State {
+    pub net: Net,
+    pub page: Page,
+    pub address: String,
+    pub new_token: String,
+    pub target: Option<Target>,
+    pub snapshot: Option<Snapshot>,
+    pub error: Option<String>,
+    refreshed: Option<Instant>,
+    is_refreshing: bool,
+    pub question: Option<Question>,
+    tasks: Vec<Task>,
+    last_task: u64,
+    /// The app that is open
+    pub app: Option<AppPage>,
+    pub deploy_dir: String,
+    pub job_file: String,
+    pub commit: String,
+}
+
+impl State {
+    pub fn new(ctx: egui::Context) -> std::io::Result<Self> {
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        });
+        Ok(Self {
+            net: Net::new(ctx)?,
+            page: Page::Apps,
+            address: address_file()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .unwrap_or_default(),
+            new_token: String::new(),
+            target: None,
+            snapshot: None,
+            error: None,
+            refreshed: None,
+            is_refreshing: false,
+            question: None,
+            tasks: vec![],
+            last_task: 0,
+            app: None,
+            deploy_dir: String::new(),
+            job_file: String::new(),
+            commit: String::new(),
+        })
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        for update in self.net.updates() {
+            update(self);
+        }
+        if self.target.is_none() {
+            egui::CentralPanel::default().show(ui, |ui| pages::connect::show(ui, self));
+            return;
+        }
+        self.refresh_if_due();
+        ui.ctx().request_repaint_after(REFRESH_INTERVAL);
+
+        egui::Panel::top("pages").show(ui, |ui| self.show_header(ui));
+        if !self.tasks.is_empty() {
+            egui::Panel::bottom("tasks").show(ui, |ui| self.show_tasks(ui));
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            let snapshot = self.snapshot.as_ref();
+            let problem = self.error.clone();
+            if let Some(e) = problem.or(snapshot.and_then(|s| s.problem.clone())) {
+                ui.colored_label(BAD, e);
+            }
+            if self.snapshot.is_none() {
+                ui.label("Loading...");
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| match (self.page, self.app.is_some()) {
+                    (Page::Machines, _) => pages::machines::show(ui, self),
+                    (Page::Apps, false) => pages::apps::show(ui, self),
+                    (Page::Apps, true) => pages::app::show(ui, self),
+                    (Page::Jobs, _) => pages::jobs::show(ui, self),
+                });
+        });
+        self.show_question(ui.ctx());
+    }
+
+    fn show_header(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.heading("Undergrid");
+            ui.add_space(12.0);
+            for (page, name) in [
+                (Page::Apps, "Apps"),
+                (Page::Machines, "Machines"),
+                (Page::Jobs, "Jobs"),
+            ] {
+                if ui.selectable_label(self.page == page, name).clicked() {
+                    self.page = page;
+                    self.app = None;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Disconnect").clicked() {
+                    self.disconnect();
+                }
+                ui.weak(&self.address);
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn show_tasks(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let mut closed = None;
+        for task in &self.tasks {
+            ui.horizontal_wrapped(|ui| {
+                match task.result {
+                    None => drop(ui.spinner()),
+                    Some(ok) => {
+                        let color = if ok { GOOD } else { BAD };
+                        ui.label(RichText::new(if ok { "Done" } else { "Failed" }).color(color));
+                    }
+                }
+                ui.label(&task.title);
+                ui.weak(&task.line);
+                if task.result.is_some() && ui.small_button("Close").clicked() {
+                    closed = Some(task.id);
+                }
+            });
+        }
+        self.tasks.retain(|t| Some(t.id) != closed);
+        ui.add_space(4.0);
+    }
+
+    fn show_question(&mut self, ctx: &egui::Context) {
+        let Some(question) = &self.question else {
+            return;
+        };
+        let mut chosen = None;
+        let modal = egui::Modal::new(egui::Id::unique("question")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading(&question.title);
+            ui.label(&question.text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                for (i, (answer, _)) in question.answers.iter().enumerate() {
+                    if ui.button(answer).clicked() {
+                        chosen = Some(i);
+                    }
+                }
+            });
+        });
+        if let Some(i) = chosen {
+            let mut question = self.question.take();
+            if let Some(question) = &mut question {
+                (question.answers.swap_remove(i).1)(self);
+            }
+        } else if modal.should_close() {
+            self.question = None;
+        }
+    }
+
+    pub fn ask(&mut self, title: String, text: String, answer: &str, action: Action) {
+        self.question = Some(Question {
+            title,
+            text,
+            answers: vec![(answer.to_string(), action)],
+        });
+    }
+
+    pub fn connect(&mut self, target: Target) {
+        if let Some(file) = address_file() {
+            // Only saves typing it again
+            let _ = std::fs::write(file, &target.address);
+        }
+        self.address = target.address.clone();
+        self.target = Some(target);
+        self.refresh();
+    }
+
+    pub fn disconnect(&mut self) {
+        self.target = None;
+        self.snapshot = None;
+        self.error = None;
+        self.app = None;
+        self.question = None;
+    }
+
+    fn refresh_if_due(&mut self) {
+        let is_due = |at: Instant| at.elapsed() >= REFRESH_INTERVAL;
+        if self.refreshed.is_none_or(is_due) {
+            self.refresh();
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        let Some(target) = self.target.clone().filter(|_| !self.is_refreshing) else {
+            return;
+        };
+        self.is_refreshing = true;
+        let address = target.address.clone();
+        self.net.spawn(async move {
+            let result = load(target).await;
+            move |state: &mut State| {
+                state.is_refreshing = false;
+                state.refreshed = Some(Instant::now());
+                if state.target.as_ref().is_none_or(|t| t.address != address) {
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        state.snapshot = Some(snapshot);
+                        state.error = None;
+                    }
+                    Err(e) => state.error = Some(e.to_string()),
+                }
+            }
+        });
+    }
+
+    /// Do something in the background and show how it goes
+    pub fn start<F>(&mut self, title: String, work: impl FnOnce(Target, Progress) -> F)
+    where
+        F: Future<Output = Result<String, Error>> + Send + 'static,
+    {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        self.last_task += 1;
+        let id = self.last_task;
+        self.tasks.push(Task {
+            id,
+            title,
+            line: String::new(),
+            result: None,
+        });
+        let progress = Progress {
+            id,
+            sender: self.net.sender(),
+        };
+        let work = work(target, progress);
+        self.net.spawn(async move {
+            let result = work.await;
+            move |state: &mut State| {
+                if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
+                    task.result = Some(result.is_ok());
+                    task.line = result.unwrap_or_else(|e| e.to_string());
+                }
+                state.refresh();
+            }
+        });
+    }
+}
+
+/// Shows what a task is doing
+#[derive(Clone)]
+pub struct Progress {
+    id: u64,
+    sender: UpdateSender,
+}
+
+impl Progress {
+    pub fn show(&self, line: String) {
+        let id = self.id;
+        self.sender.send(Box::new(move |state| {
+            if let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) {
+                task.line = line;
+            }
+        }));
+    }
+}
+
+pub fn token_file() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join(".undergrid").join("token"))
+}
+
+fn address_file() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join(".undergrid").join("ui-address"))
+}
+
+/// Save a token like the CLI expects it
+pub fn save_token(text: &str) -> Result<Token, Error> {
+    let token = Token::new(text)?;
+    let file = token_file().ok_or("HOME directory not found")?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    // Never replaces the token of a node
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(file)?, text.trim().as_bytes())?;
+    Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use mesh::undergrid::{App, AppStatus, GetAppsResponse};
+
+    /// Nothing listens there, so the state is never refreshed
+    fn window<'a>(address: &str) -> Harness<'a, State> {
+        let mut state = State::new(egui::Context::default()).unwrap();
+        state.target = Some(Target {
+            address: "http://127.0.0.1:9".to_string(),
+            token: Token::new(&"a".repeat(32)).unwrap(),
+        });
+        let app = App {
+            id: "pineventory".to_string(),
+            node_id: "a".to_string(),
+            running: true,
+            ..Default::default()
+        };
+        state.snapshot = Some(Snapshot {
+            apps: GetAppsResponse {
+                apps: vec![AppStatus {
+                    app: Some(app),
+                    hostname: "laptop".to_string(),
+                    address: address.to_string(),
+                    online: !address.is_empty(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        Harness::new_ui_state(|ui, state: &mut State| state.show(ui), state)
+    }
+
+    #[test]
+    fn changes_need_a_confirmation() {
+        let online = "http://127.0.0.1:1";
+        for (address, button, answer) in [
+            (online, "Stop...", "Stop"),
+            (online, "Remove...", "Copy and remove"),
+            (online, "Remove...", "Leave data there"),
+            ("", "Remove...", "Remove"),
+        ] {
+            let mut window = window(address);
+            window.run_steps(2);
+            window.get_by_label(button).click();
+            window.run_steps(3);
+            assert!(window.state().question.is_some());
+            assert!(window.state().tasks.is_empty());
+
+            window.get_by_label("Cancel").click();
+            window.run_steps(3);
+            assert!(window.state().question.is_none());
+            assert!(window.state().tasks.is_empty());
+
+            window.get_by_label(button).click();
+            window.run_steps(3);
+            window.get_by_label(answer).click();
+            window.run_steps(3);
+            assert!(window.state().question.is_none());
+            assert_eq!(window.state().tasks.len(), 1);
+        }
+    }
+}

@@ -1,0 +1,44 @@
+pub mod app;
+pub mod apps;
+pub mod connect;
+pub mod jobs;
+pub mod machines;
+
+use eframe::egui;
+
+use crate::state::State;
+
+/// A path with a button to choose it
+pub fn path_input(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    hint: &str,
+    path: fn(&mut State) -> Option<&mut String>,
+    pick: fn() -> Option<std::path::PathBuf>,
+) {
+    if let Some(text) = path(state) {
+        ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint)
+                .desired_width(320.0),
+        );
+    }
+    if ui.button("Browse...").clicked() {
+        state.net.spawn(async move {
+            let picked = tokio::task::spawn_blocking(pick).await.ok().flatten();
+            move |state: &mut State| {
+                if let (Some(picked), Some(text)) = (picked, path(state)) {
+                    *text = picked.display().to_string();
+                }
+            }
+        });
+    }
+}
+
+pub fn pick_folder() -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new().pick_folder()
+}
+
+pub fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}

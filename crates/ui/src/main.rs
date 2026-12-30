@@ -1,0 +1,29 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod net;
+mod pages;
+mod state;
+
+use eframe::egui;
+
+struct App(state::State);
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.show(ui);
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 700.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Undergrid",
+        options,
+        Box::new(|cc| {
+            let state = state::State::new(cc.egui_ctx.clone())?;
+            Ok(Box::new(App(state)))
+        }),
+    )
+}
