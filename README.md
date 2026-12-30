@@ -122,7 +122,7 @@ docker run --rm -v <local volume>:/v alpine:3 tar -C /v -cf - . > db.tar
 cargo run -p cli -- --node http://<NODE_IP>:<PORT> app push <app> <volume> db.tar --replace
 ```
 
-If a move fails, the app starts again where it was. After a move the old volumes are kept for at least 10 minutes and deleted once the app is healthy on its new node.
+If a move fails, the app starts again where it was. The new node needs free space for the volumes, and for its older copy if it still has one. After a move the old volumes are kept for at least 10 minutes and deleted once the app is healthy on its new node.
 
 ## Architecture
 Nodes talk to each other over gRPC, with the message and service definitions in `proto/undergrid.proto`.

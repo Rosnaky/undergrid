@@ -62,7 +62,8 @@ impl NodeAgentService {
             return Err(failed("The app is on another node, try again"));
         }
         let data = self.app_data(id).await;
-        if !data.is_deployed(&app) {
+        // A stopped app that was moved never started here
+        if app.running && !data.is_deployed(&app) {
             return Err(failed("The app has not started yet, check its status"));
         }
         Ok((app, data))
@@ -236,10 +237,16 @@ impl NodeAgentService {
             }
         }
         let data = self.app_data(&app.id).await;
-        if data.spare().is_some() {
+        let spare = data.spare();
+        // Keep a copy of this app until the new data has arrived
+        let has_copy = spare == Some(app.created_ms);
+        if spare.is_some() && !has_copy {
             data.remove_volumes().await.map_err(failed)?;
         }
-        if let Some(volume) = data.volumes().await.map_err(failed)?.into_values().next() {
+        let volumes = data.volumes().await.map_err(failed)?;
+        if let Some(volume) = volumes.into_values().next()
+            && !has_copy
+        {
             return Err(failed(format!(
                 "The node still has older data of this app. \
                  If you do not need it, remove it there with: docker volume rm {}",
@@ -250,8 +257,8 @@ impl NodeAgentService {
         data.mark_spare(&app).map_err(failed)?;
         let result = self.receive_volumes(&app, &data, &mut stream, &tx).await;
         let cleaned = match &result {
-            Ok(()) => data.clear().await,
-            Err(_) => data.remove_volumes().await,
+            Err(_) if !has_copy => data.remove_volumes().await,
+            _ => data.clear().await,
         };
         result.and(cleaned).map_err(failed)?;
         let _ = tx.send(Ok(ReceiveAppResponse {})).await;
@@ -269,17 +276,17 @@ impl NodeAgentService {
         tx.send(Ok(ReceiveAppResponse {}))
             .await
             .map_err(|_| "The other node stopped the move")?;
-        loop {
-            match next_part(stream).await? {
-                Part::Target(target) => {
-                    let volume = data.volume(&target.volume).await?;
-                    data::extract(&volume, stream).await?;
-                    data::swap(&volume, true).await?;
-                }
-                Part::Complete(true) => return Ok(()),
-                _ => return Err("Unexpected message".to_string()),
+        let mut volumes = Vec::new();
+        if let Err(e) = extract_volumes(data, stream, &mut volumes).await {
+            for volume in &volumes {
+                data::discard(volume).await;
             }
+            return Err(e);
         }
+        for volume in &volumes {
+            data::swap(volume, true).await?;
+        }
+        Ok(())
     }
 
     /// Delete old volumes once their app is healthy on its new node
@@ -323,6 +330,25 @@ impl NodeAgentService {
     }
 }
 
+/// Collects the volumes that arrived completely
+async fn extract_volumes(
+    data: &AppData,
+    stream: &mut Streaming<VolumeData>,
+    volumes: &mut Vec<String>,
+) -> Result<(), String> {
+    loop {
+        match next_part(stream).await? {
+            Part::Target(target) => {
+                let volume = data.volume(&target.volume).await?;
+                data::extract(&volume, stream).await?;
+                volumes.push(volume);
+            }
+            Part::Complete(true) => return Ok(()),
+            _ => return Err("Unexpected message".to_string()),
+        }
+    }
+}
+
 /// Stop an app and copy its volumes to another node
 async fn send_app(mut client: Client, app: &App, data: &AppData) -> Result<(), Status> {
     let (tx, rx) = mpsc::channel(4);
@@ -338,8 +364,10 @@ async fn send_app(mut client: Client, app: &App, data: &AppData) -> Result<(), S
 
     data.stop().await.map_err(failed)?;
     if let Err(e) = send_volumes(app, data, &tx).await {
-        drop(tx);
-        // The other node knows better what went wrong
+        // Only the other node knows why it ended the transfer
+        if !tx.is_closed() {
+            return Err(failed(e));
+        }
         return Err(match replies.message().await {
             Err(status) if status.code() == Code::FailedPrecondition => status,
             _ => failed(e),

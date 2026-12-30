@@ -180,7 +180,7 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
                 })
                 .await
                 .map_err(message)?;
-            println!("App '{}' moved, it starts on {} now", app, node);
+            println!("App '{}' moved to {}", app, node);
         }
     }
     Ok(())

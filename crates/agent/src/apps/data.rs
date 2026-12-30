@@ -22,6 +22,14 @@ use crate::apps::{
 /// Reads and writes volumes, since their files belong to the users of the containers
 const HELPER_IMAGE: &str = "alpine:3";
 
+/// Its files would be missing in every copy
+const CHECK: &str = r#"
+if [ -e /volume/.undergrid-old ]; then
+    echo "Replacing the files of a volume was interrupted, the old ones are in .undergrid-old" >&2
+    exit 1
+fi
+"#;
+
 const EXPORT: &str = "tar -C /volume --exclude './.undergrid-*' -cf - .";
 
 /// The old files stay in place until everything has arrived
@@ -191,7 +199,9 @@ fn helper(volume: &str, script: &str) -> Command {
     let mut cmd = docker();
     cmd.args(["run", "--rm", "-i", "--network", "none", "-v"])
         .arg(format!("{}:/volume", volume))
-        .args([HELPER_IMAGE, "sh", "-c", script, "sh"]);
+        .args([HELPER_IMAGE, "sh", "-c"])
+        .arg(format!("{}{}", CHECK, script))
+        .arg("sh");
     cmd
 }
 

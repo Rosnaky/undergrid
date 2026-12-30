@@ -2858,7 +2858,9 @@ fn push_request(
 // Needs Docker
 #[tokio::test]
 async fn app_moves_with_its_data() {
-    use mesh::undergrid::{App, DeployAppRequest, MoveAppRequest};
+    use mesh::undergrid::{
+        App, AppAction, ChangeAppRequest, DeployAppRequest, MoveAppRequest, PullVolumeRequest,
+    };
 
     let nodes = [
         start_node("A", allocate_port()).await,
@@ -2992,6 +2994,27 @@ volumes: {data: {}}
     wait_until(&|| is_deployed(new) && !marker(old, "deployed").exists()).await;
     assert!(!marker(new, "spare").exists());
 
+    // A broken move back starts the app again and keeps the older copy
+    let is_running = |i: usize| {
+        let output = std::process::Command::new("docker")
+            .args(["ps", "-q", "--filter"])
+            .arg(format!("name=undergrid-{}-test-web", nodes[i].port))
+            .output()
+            .unwrap();
+        !output.stdout.is_empty()
+    };
+    let mut node = pool.open(&addr(&nodes[new])).unwrap();
+    let back = MoveAppRequest {
+        app_id: "test".to_string(),
+        hostname: nodes[old].node_id.clone(),
+    };
+    in_volume(&volume(new), "mkdir .undergrid-old");
+    let broken = node.move_app(back.clone()).await.unwrap_err();
+    assert!(broken.message().contains("interrupted"), "{}", broken);
+    in_volume(&volume(new), "rmdir .undergrid-old");
+    assert!(is_running(new));
+    assert_eq!(in_volume(&volume(old), files), expected);
+
     // The old volume is kept until the app is healthy
     let service = NodeAgentService::new(nodes[old].state.clone(), pool.clone());
     service.remove_spares(Duration::from_secs(600)).await;
@@ -3020,6 +3043,27 @@ volumes: {data: {}}
     assert!(!has_volume(&volume(old)));
     assert_eq!(in_volume(&volume(new), files), expected);
 
+    // The data of a stopped app can be copied on a node where it never ran
+    let stop = ChangeAppRequest {
+        app_id: "test".to_string(),
+        action: AppAction::Stop as i32,
+    };
+    client.change_app(stop).await.unwrap();
+    wait_until(&|| !is_running(new)).await;
+    node.move_app(back).await.unwrap();
+    let mut node = pool.open(&addr(&nodes[old])).unwrap();
+    let pull = PullVolumeRequest {
+        app_id: "test".to_string(),
+        volume: "data".to_string(),
+    };
+    let mut stream = node.pull_volume(pull).await.unwrap().into_inner();
+    let mut tar = Vec::new();
+    mesh::transfer::receive(&mut stream, &mut tar)
+        .await
+        .unwrap();
+    assert!(tar.starts_with(b"./"));
+    assert!(!is_running(old));
+
     for task in tasks {
         task.abort();
     }
@@ -3032,13 +3076,87 @@ volumes: {data: {}}
             .unwrap();
     }
     std::process::Command::new("docker")
-        .args(["volume", "rm", &volume(new)])
+        .args(["volume", "rm", &volume(new), &volume(old)])
         .output()
         .unwrap();
     for (node, dir) in nodes.into_iter().zip(dirs) {
         shutdown_node(node);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+// Needs Docker
+#[tokio::test]
+async fn volumes_of_an_older_app_are_not_reused() {
+    let dir = temp_dir();
+    let port = allocate_port();
+    let volume = format!("undergrid-{}-test_data", port);
+    let project = format!("com.docker.compose.project=undergrid-{}-test", port);
+    std::process::Command::new("docker")
+        .args(["volume", "create", "--label", &project, "--label"])
+        .args(["com.docker.compose.volume=data", &volume])
+        .output()
+        .unwrap();
+    let app = |created_ms| mesh::undergrid::App {
+        id: "test".to_string(),
+        created_ms,
+        ..Default::default()
+    };
+    let data = agent::apps::data::AppData::new(&dir, port, "test");
+
+    data.claim_spare(&app(2)).await.unwrap();
+    assert!(has_volume(&volume));
+    data.mark_spare(&app(1)).unwrap();
+    data.claim_spare(&app(1)).await.unwrap();
+    assert!(has_volume(&volume));
+    assert_eq!(data.spare(), None);
+
+    data.mark_spare(&app(1)).unwrap();
+    data.claim_spare(&app(2)).await.unwrap();
+    assert!(!has_volume(&volume));
+    assert_eq!(data.spare(), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn app_is_not_assigned_to_a_node_that_left() {
+    let node = start_node("A", allocate_port()).await;
+    let pool = ClientPool::new(test_token());
+    run_raft_ticks(&[&node.state], &pool, Duration::from_millis(1500)).await;
+    let app = mesh::undergrid::App {
+        id: "test".to_string(),
+        node_id: "A".to_string(),
+        created_ms: 1,
+        ..Default::default()
+    };
+    let request = mesh::undergrid::AssignAppRequest {
+        app_id: "test".to_string(),
+        from_node_id: "A".to_string(),
+        to_node_id: "gone".to_string(),
+        created_ms: 1,
+        deployment: agent::apps::deployment(&app),
+    };
+    let mut client = pool
+        .get(&format!("http://127.0.0.1:{}", node.port))
+        .await
+        .unwrap();
+    // The second one is left from an attempt without a majority
+    for node_id in ["A", "gone"] {
+        let current = mesh::undergrid::App {
+            node_id: node_id.to_string(),
+            ..app.clone()
+        };
+        let mut s = node.state.write().await;
+        s.orchestrator.apps.insert("test".to_string(), current);
+        drop(s);
+        let error = client.assign_app(request.clone()).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            node.state.read().await.orchestrator.apps["test"].node_id,
+            "A"
+        );
+    }
+    shutdown_node(node);
 }
 
 #[tokio::test]
