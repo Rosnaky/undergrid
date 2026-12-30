@@ -1,4 +1,4 @@
-use std::{io::ErrorKind, process::Stdio, time::Duration};
+use std::{process::Stdio, time::Duration};
 
 use mesh::undergrid::RunInAppResponse;
 use tokio::{
@@ -34,7 +34,8 @@ pub async fn run_in_volume(
     let mut cmd = docker();
     cmd.args(["run", "--rm", "-i", "--init", "--network", "none"])
         .args(["--name", &name, "-w", "/volume", "-v"])
-        .arg(format!("{}:/volume", volume))
+        // Docker would change the owner of an empty volume
+        .arg(format!("{}:/volume:nocopy", volume))
         .arg(image)
         // The container goes on if the agent stops
         .args(["timeout", "-s", "KILL", &TIMEOUT.as_secs().to_string()])
@@ -60,6 +61,7 @@ async fn run(
     timeout: Duration,
     max_output: u64,
 ) -> Result<RunInAppResponse, String> {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let run = async {
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -76,53 +78,52 @@ async fn run(
             drop(stdin);
             std::future::pending::<()>().await;
         };
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let read = async {
-            let result = tokio::try_join!(
+            tokio::try_join!(
                 read_start(child.stdout.take(), &mut stdout, max_output),
                 read_start(child.stderr.take(), &mut stderr, MAX_ERRORS)
-            );
-            // Docker Compose has a second process, so the other pipe can stay open
-            let truncated = match result {
-                Err(e) if e.kind() == ErrorKind::FileTooLarge => true,
-                result => result.map(|_| false)?,
-            };
-            if truncated {
-                child.start_kill()?;
-            }
-            Ok::<_, std::io::Error>((truncated, child.wait().await?))
+            )?;
+            child.wait().await
         };
         // A command can end without reading its input
-        let (truncated, status) = tokio::select! {
-            result = read => result?,
+        tokio::select! {
+            result = read => result,
             _ = write => unreachable!(),
-        };
-        Ok(RunInAppResponse {
-            stdout,
-            stderr,
-            exit_code: status.code().unwrap_or(-1),
-            truncated,
-        })
+        }
     };
-    tokio::time::timeout(timeout, run)
-        .await
-        .map_err(|_| format!("The command took longer than {} seconds", timeout.as_secs()))?
-        .map_err(|e: std::io::Error| format!("Could not run docker: {}", e))
+    let result = tokio::time::timeout(timeout, run).await;
+    let truncated = stdout.len() as u64 > max_output || stderr.len() as u64 > MAX_ERRORS;
+    stdout.truncate(max_output as usize);
+    stderr.truncate(MAX_ERRORS as usize);
+    let exit_code = match result {
+        Ok(Ok(status)) => status.code().unwrap_or(-1),
+        Ok(Err(e)) => return Err(format!("Could not run docker: {}", e)),
+        Err(_) if truncated => -1,
+        Err(_) => {
+            return Err(format!(
+                "The command took longer than {} seconds",
+                timeout.as_secs()
+            ));
+        }
+    };
+    Ok(RunInAppResponse {
+        stdout,
+        stderr,
+        exit_code,
+        truncated,
+    })
 }
 
-/// Fails if there is more
+/// Keeps one byte more than the limit if there is more. The rest is read too,
+/// or the command would go on in its container after the answer
 async fn read_start(
     pipe: Option<impl AsyncRead + Unpin>,
     data: &mut Vec<u8>,
     limit: u64,
 ) -> std::io::Result<()> {
-    if let Some(pipe) = pipe {
-        pipe.take(limit + 1).read_to_end(data).await?;
-    }
-    if data.len() as u64 > limit {
-        data.truncate(limit as usize);
-        return Err(ErrorKind::FileTooLarge.into());
-    }
+    let Some(mut pipe) = pipe else { return Ok(()) };
+    (&mut pipe).take(limit + 1).read_to_end(data).await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
     Ok(())
 }
 
@@ -149,8 +150,8 @@ mod tests {
         assert_eq!((result.stdout.len(), result.truncated), (1000, true));
         let result = sh("yes >&2", b"").await.unwrap();
         assert!(result.truncated);
-        let result = sh("sleep 10 & yes", b"").await.unwrap();
-        assert!(result.truncated);
+        let result = sh("head -c 9999 /dev/zero; exit 3", b"").await.unwrap();
+        assert_eq!((result.exit_code, result.truncated), (3, true));
 
         // Input that is never read does not block
         let result = sh("exit 0", &[0; 1_000_000]).await.unwrap();

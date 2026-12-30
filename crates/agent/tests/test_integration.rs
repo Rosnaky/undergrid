@@ -3475,9 +3475,19 @@ volumes: {data: {}}
     let result = run(data_volume(), "cat; cat file; stat -c %u file").await;
     assert_eq!(result.unwrap().stdout, b"inone\n0\n");
     for place in [web_service(), data_volume()] {
-        let result = run(place, "yes").await.unwrap();
+        // The answer comes after the end of the command
+        let script = "yes | head -c 9000000; sleep 1; echo done > /tmp/done; exit 3";
+        let result = run(place, script).await.unwrap();
         assert!(result.truncated && result.stdout.len() > 1_000_000);
+        assert_eq!(result.exit_code, 3);
     }
+    let result = run(web_service(), "cat /tmp/done").await.unwrap();
+    assert_eq!(result.stdout, b"done\n");
+    // Looking into an empty volume does not change its owner
+    in_volume(&unused(old), "rm file && chown 1000 . && chmod 700 .");
+    let owner = run(Place::Volume("unused".to_string()), "stat -c '%u %a' .").await;
+    assert_eq!(owner.unwrap().stdout, b"1000 700\n");
+    in_volume(&unused(old), "echo unused > file");
     let left = std::process::Command::new("docker")
         .args(["ps", "-q", "--filter"])
         .arg(format!("volume={}", volume(old)))

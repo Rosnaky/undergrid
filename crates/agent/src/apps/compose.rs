@@ -152,9 +152,10 @@ impl Compose {
 
     pub fn exec(&self, service: &str, command: &[String]) -> Command {
         let mut cmd = self.command(Path::new("/"));
-        // It goes on without its client, so it needs a limit in the container
+        // It goes on without its client, so it needs a limit in the container.
+        // `timeout` of Alpine would only stop the first process
         let limited = format!(
-            "command -v timeout > /dev/null && exec timeout {} \"$@\"; exec \"$@\"",
+            "(sleep {}; kill -KILL -$$) < /dev/null > /dev/null 2>&1 & exec \"$@\"",
             TIMEOUT.as_secs()
         );
         cmd.args(["exec", "-T", "--", service, "sh", "-c", &limited, "sh"])
