@@ -185,6 +185,12 @@ impl NodeState {
         self.app_locks.entry(id.to_string()).or_default().clone()
     }
 
+    /// Whether the app does not recover on this node
+    pub fn is_failing(&self, app_id: &str, node_id: &str) -> bool {
+        let report = self.app_reports.get(app_id);
+        report.is_some_and(|r| r.failing && r.node_id == node_id)
+    }
+
     /// Free resources of each node
     pub fn free_resources(&self) -> Vec<NodeResources> {
         let reserved = self.orchestrator.reserved_resources();

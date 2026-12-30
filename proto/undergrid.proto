@@ -369,8 +369,6 @@ message ReceiveAppResponse {}
 message MoveAppRequest {
     string app_id = 1;
     string hostname = 2;
-    // Because it kept failing on its node
-    bool failing = 3;
 }
 
 message MoveAppResponse {}
@@ -381,7 +379,6 @@ message AssignAppRequest {
     string to_node_id = 3;
     uint64 created_ms = 4;
     string deployment = 5;
-    bool failing = 6;
 }
 
 message AssignAppResponse {}

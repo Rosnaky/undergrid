@@ -2980,9 +2980,8 @@ volumes: {data: {}}
     let request = MoveAppRequest {
         app_id: "test".to_string(),
         hostname: nodes[new].node_id.clone(),
-        failing: false,
     };
-    let refused = node.move_app(request.clone()).await.unwrap_err();
+    let refused = node.move_app(request).await.unwrap_err();
     assert!(refused.message().contains("older data"), "{}", refused);
     assert_eq!(place().await.node_id, nodes[old].node_id);
     std::process::Command::new("docker")
@@ -2990,7 +2989,24 @@ volumes: {data: {}}
         .output()
         .unwrap();
 
-    node.move_app(request).await.unwrap();
+    // It moves by itself if it does not recover
+    for node in &nodes {
+        let report = mesh::undergrid::AppReport {
+            app_id: "test".to_string(),
+            node_id: nodes[old].node_id.clone(),
+            failing: true,
+            ..Default::default()
+        };
+        let mut s = node.state.write().await;
+        s.app_reports.insert("test".to_string(), report);
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while place().await.node_id == nodes[old].node_id && Instant::now() < deadline {
+        sleep(Duration::from_millis(100)).await;
+    }
+    let moved = place().await;
+    assert_eq!(moved.node_id, nodes[new].node_id);
+    assert!(moved.failed_nodes.contains_key(&nodes[old].node_id));
     assert_eq!(in_volume(&volume(new), files), expected);
     wait_until(&|| is_deployed(new) && !marker(old, "deployed").exists()).await;
     assert!(!marker(new, "spare").exists());
@@ -3008,7 +3024,6 @@ volumes: {data: {}}
     let back = MoveAppRequest {
         app_id: "test".to_string(),
         hostname: nodes[old].node_id.clone(),
-        failing: false,
     };
     in_volume(&volume(new), "mkdir .undergrid-old");
     let broken = node.move_app(back.clone()).await.unwrap_err();
@@ -3137,7 +3152,6 @@ async fn app_is_not_assigned_to_a_node_that_left() {
         to_node_id: "gone".to_string(),
         created_ms: 1,
         deployment: agent::apps::deployment(&app),
-        failing: true,
     };
     let mut client = pool
         .get(&format!("http://127.0.0.1:{}", node.port))

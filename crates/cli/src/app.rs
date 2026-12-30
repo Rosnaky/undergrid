@@ -177,7 +177,6 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
                 .move_app(MoveAppRequest {
                     app_id: app.clone(),
                     hostname: node.clone(),
-                    failing: false,
                 })
                 .await
                 .map_err(message)?;
@@ -413,10 +412,10 @@ fn describe(status: &AppStatus) -> String {
         );
     }
     if !app.failed_nodes.is_empty() {
-        text += "  Moved here because it kept failing on another node\n";
+        text += "  It kept failing on another node before\n";
     }
     if report.failing {
-        text += "  Restarting does not help, it moves once another node has room\n";
+        text += "  Restarting does not help, check the logs\n";
     }
     if !report.error.is_empty() {
         text += &format!("  Problem: {}\n", report.error.replace('\n', "\n    "));

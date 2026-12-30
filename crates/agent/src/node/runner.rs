@@ -17,8 +17,8 @@ use crate::{
     node::state::NodeState,
 };
 
-/// Wait before asking a node again that could not take an app
-const REFUSED_MOVE_DELAY: Duration = Duration::from_secs(600);
+/// Wait before asking a node again that could not take an app, since each try can stop it
+const REFUSED_MOVE_DELAY: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
     let role = {
@@ -230,10 +230,7 @@ fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, po
         .apps
         .values()
         .filter(|app| {
-            app.running
-                && !s.moving_apps.contains(&app.id)
-                && (s.app_reports.get(&app.id))
-                    .is_some_and(|r| r.failing && r.node_id == app.node_id)
+            app.running && !s.moving_apps.contains(&app.id) && s.is_failing(&app.id, &app.node_id)
         })
         .cloned()
         .collect();
@@ -259,7 +256,6 @@ fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, po
             let request = MoveAppRequest {
                 app_id: app.id.clone(),
                 hostname: target.clone(),
-                failing: true,
             };
             let result = match pool.open(&addr) {
                 Ok(mut node) => node.move_app(request).await.map_err(|e| e.to_string()),

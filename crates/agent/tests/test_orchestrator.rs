@@ -747,7 +747,6 @@ fn app_is_only_assigned_if_it_did_not_change_during_the_move() {
         to_node_id: "B".to_string(),
         created_ms: o.apps["a"].created_ms,
         deployment: agent::apps::deployment(&o.apps["a"]),
-        failing: false,
     };
 
     let update = mesh::undergrid::App {
@@ -787,9 +786,9 @@ fn failing_app_does_not_return_to_a_node_it_failed_on() {
         to_node_id: "B".to_string(),
         created_ms: o.apps["a"].created_ms,
         deployment: agent::apps::deployment(&o.apps["a"]),
-        failing: true,
     };
     o.assign_app(&request).unwrap();
+    o.mark_failed("a", "A");
     assert_eq!(o.find_other_node(&o.apps["a"], &nodes), None);
 
     // It can try again the next day, or once it was updated

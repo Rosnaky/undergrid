@@ -142,11 +142,12 @@ impl NodeAgentService {
 
     pub(super) async fn move_app_away(&self, req: MoveAppRequest) -> Result<(), Status> {
         let _lock = self.lock_app(&req.app_id).await?;
-        let (app, data) = if req.failing {
-            self.placed_app(&req.app_id).await?
-        } else {
-            self.own_app(&req.app_id).await?
-        };
+        let (app, data) = self.placed_app(&req.app_id).await?;
+        let is_failing = (self.state.read().await).is_failing(&app.id, &app.node_id);
+        // A failing app may never have started
+        if !is_failing {
+            self.own_app(&req.app_id).await?;
+        }
         let (target_id, addr) = {
             let s = self.state.read().await;
             if req.hostname == s.hostname || req.hostname == s.raft.node_id {
@@ -187,7 +188,6 @@ impl NodeAgentService {
             to_node_id: target_id,
             created_ms: app.created_ms,
             deployment: deployment(&app),
-            failing: req.failing,
         };
         let result = match data.mark_spare(&app) {
             Ok(()) => self.assign(assign).await,

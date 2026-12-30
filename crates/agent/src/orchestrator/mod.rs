@@ -290,12 +290,15 @@ impl Orchestrator {
                 "The app changed during the move".to_string(),
             ));
         };
-        if req.failing && app.node_id != req.to_node_id {
-            app.failed_nodes.insert(req.from_node_id.clone(), now_ms());
-        }
         app.failed_nodes.remove(&req.to_node_id);
         app.node_id = req.to_node_id.clone();
         Ok(())
+    }
+
+    pub fn mark_failed(&mut self, app_id: &str, node_id: &str) {
+        if let Some(app) = self.apps.get_mut(app_id) {
+            app.failed_nodes.insert(node_id.to_string(), now_ms());
+        }
     }
 
     /// Give new apps a node. They stay there, since their data is there
