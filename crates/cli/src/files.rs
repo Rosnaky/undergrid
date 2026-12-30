@@ -71,6 +71,8 @@ pub async fn read_as_tar(
     let task = tokio::task::spawn_blocking(move || {
         let mut tar = Builder::new(SyncIoBridge::new(writer));
         tar.follow_symlinks(false);
+        // The tar program of the node cannot read files with holes
+        tar.sparse(false);
         add_all(&mut tar, Path::new(&path), Path::new("."))?;
         tar.finish()
     });
@@ -221,11 +223,16 @@ mod tests {
         assert!(super::bundle(&dir, &["../app".to_string()]).is_err());
         assert!(super::bundle(&dir, &["missing".to_string()]).is_err());
 
+        let with_hole = File::create(dir.join("hole")).unwrap();
+        with_hole.set_len(1024 * 1024).unwrap();
         let path = dir.to_str().unwrap();
         let (mut reader, task) = read_as_tar(path, false).await.unwrap();
         let mut data = Vec::new();
         reader.read_to_end(&mut data).await.unwrap();
         task.await.unwrap().unwrap();
+        for entry in tar::Archive::new(&data[..]).entries().unwrap() {
+            assert!(!entry.unwrap().header().entry_type().is_gnu_sparse());
+        }
         let (file, copy) = (root.join("a.tar"), root.join("copy"));
         fs::write(&file, data).unwrap();
         unpack(file.to_str().unwrap(), copy.to_str().unwrap())
