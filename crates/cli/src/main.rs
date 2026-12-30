@@ -1,13 +1,12 @@
 mod app;
-mod job;
 mod node;
 
 use clap::{Parser, Subcommand};
+use cli::{Error, jobs};
 use mesh::{
     auth::{AddToken, Token},
     undergrid::{
-        GetJobStatusRequest, JobStatus as ProtoJobStatus, SubmitJobRequest, TaskSpec,
-        node_agent_client::NodeAgentClient,
+        GetJobStatusRequest, JobStatus as ProtoJobStatus, node_agent_client::NodeAgentClient,
     },
 };
 use tonic::transport::Endpoint;
@@ -43,7 +42,7 @@ struct Cli {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Error> {
     let cli = Cli::parse();
     let secret = Token::load()?;
     let token = AddToken(secret.clone());
@@ -51,38 +50,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::Submit { file } => {
-            let contents = std::fs::read_to_string(&file)
-                .map_err(|e| format!("Failed to read '{}': {}", file, e))?;
-            let job_file: job::JobFile =
-                toml::from_str(&contents).map_err(|e| format!("Invalid TOML: {}", e))?;
-
-            let tasks: Vec<TaskSpec> = job_file
-                .tasks
-                .iter()
-                .map(|(id, def)| def.to_proto(id))
-                .collect();
-
-            println!(
-                "Submitting job '{}' with {} tasks...",
-                job_file.job.id,
-                tasks.len()
-            );
-
             let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);
-            let response = client
-                .submit_job(SubmitJobRequest {
-                    job_id: job_file.job.id.clone(),
-                    tasks,
-                })
-                .await?
-                .into_inner();
-
-            if response.accepted {
-                println!("Job '{}' submitted successfully", job_file.job.id);
-            } else {
-                eprintln!("Job rejected: {}", response.error);
-                std::process::exit(1);
-            }
+            println!("{}", jobs::submit(&mut client, &file).await?);
         }
         Commands::Status { job_id } => {
             let mut client = NodeAgentClient::with_interceptor(endpoint.connect().await?, token);
