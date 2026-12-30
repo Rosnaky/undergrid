@@ -71,6 +71,12 @@ impl Compose {
         self.with_config(config, &args).await
     }
 
+    pub async fn restart(&self, service: &str) -> Result<(), String> {
+        self.without_config(&["restart", "--", service])
+            .await
+            .map(|_| ())
+    }
+
     pub async fn stop(&self) -> Result<(), String> {
         self.without_config(&["stop"]).await.map(|_| ())
     }
@@ -242,6 +248,7 @@ fn parse_services(json: &[u8]) -> Result<Vec<ServiceReport>, String> {
                 state: text("State"),
                 health: text("Health"),
                 exit_code: entry["ExitCode"].as_i64().unwrap_or_default() as i32,
+                restarts: 0,
             });
         }
     }

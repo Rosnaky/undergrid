@@ -21,6 +21,9 @@ use crate::{apps::compose::Compose, node::state::NodeState};
 const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 
+/// Healthy for this long means that the last restart helped
+const RECOVERED: Duration = Duration::from_secs(600);
+
 /// Time to find the cluster after a restart, since an app may have moved
 const SYNC_TIMEOUT_SECS: u64 = 60;
 
@@ -28,6 +31,63 @@ struct Retry {
     deployment: String,
     failures: u32,
     at: Instant,
+}
+
+/// Restarts of one unhealthy service
+struct Restarts {
+    count: u32,
+    last: Instant,
+}
+
+impl Restarts {
+    fn may_restart(&self) -> bool {
+        self.last.elapsed() >= retry_delay(self.count)
+    }
+}
+
+/// App and service name
+type ServiceKey = (String, String);
+
+/// Count restarts and forget them once a service has recovered
+fn track_restarts(
+    restarts: &mut HashMap<ServiceKey, Restarts>,
+    id: &str,
+    restarted: Vec<String>,
+    services: &mut [ServiceReport],
+) {
+    for name in restarted {
+        let entry = restarts.entry((id.to_string(), name)).or_insert(Restarts {
+            count: 0,
+            last: Instant::now(),
+        });
+        entry.count += 1;
+        entry.last = Instant::now();
+    }
+    restarts.retain(|(app, name), r| {
+        app != id
+            || services.iter_mut().any(|s| {
+                let recovered = s.health == "healthy" && r.last.elapsed() > RECOVERED;
+                if s.name != *name || recovered {
+                    return false;
+                }
+                s.restarts = r.count;
+                true
+            })
+    });
+}
+
+struct Update {
+    services: Vec<ServiceReport>,
+    restarted: Vec<String>,
+}
+
+impl From<Vec<ServiceReport>> for Update {
+    fn from(services: Vec<ServiceReport>) -> Self {
+        Self {
+            services,
+            restarted: vec![],
+        }
+    }
 }
 
 /// Unique for each deploy, since bundles start with a random nonce
@@ -89,21 +149,21 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
     let mut last_check = Instant::now();
     let mut busy: HashSet<String> = HashSet::new();
     let mut retries: HashMap<String, Retry> = HashMap::new();
+    let mut restarts: HashMap<ServiceKey, Restarts> = HashMap::new();
     let mut tasks = JoinSet::new();
 
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         while let Some(result) = tasks.try_join_next() {
-            let (id, deployment, result): (String, String, Result<Vec<ServiceReport>, String>) =
-                match result {
-                    Ok(done) => done,
-                    Err(e) => {
-                        tracing::error!("App task panicked: {}", e);
-                        busy.clear();
-                        continue;
-                    }
-                };
+            let (id, deployment, result): (String, String, Result<Update, String>) = match result {
+                Ok(done) => done,
+                Err(e) => {
+                    tracing::error!("App task panicked: {}", e);
+                    busy.clear();
+                    continue;
+                }
+            };
             busy.remove(&id);
             let removed = deployment.is_empty();
             let error = match &result {
@@ -126,6 +186,10 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                     e.clone()
                 }
             };
+            let services = result.ok().map(|mut update| {
+                track_restarts(&mut restarts, &id, update.restarted, &mut update.services);
+                update.services
+            });
             let mut s = state.write().await;
             // Not on this node anymore
             if removed && error.is_empty() {
@@ -133,7 +197,7 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 continue;
             }
             let node_id = s.raft.node_id.clone();
-            let services = result.unwrap_or_else(|_| {
+            let services = services.unwrap_or_else(|| {
                 let old = s.app_reports.remove(&id);
                 old.map(|r| r.services).unwrap_or_default()
             });
@@ -180,9 +244,15 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             if waiting || !busy.insert(id.clone()) {
                 continue;
             }
+            let restarted_lately: HashSet<String> = restarts
+                .iter()
+                .filter(|((app, _), r)| *app == id && !r.may_restart())
+                .map(|((_, name), _)| name.clone())
+                .collect();
             let (root, token) = (root.clone(), token.clone());
             tasks.spawn(async move {
-                let result = update(&root, port, &token, &id, app.as_ref()).await;
+                let result =
+                    update(&root, port, &token, &id, app.as_ref(), &restarted_lately).await;
                 (id, deployment, result)
             });
         }
@@ -196,7 +266,8 @@ async fn update(
     token: &Token,
     id: &str,
     app: Option<&App>,
-) -> Result<Vec<ServiceReport>, String> {
+    restarted_lately: &HashSet<String>,
+) -> Result<Update, String> {
     let compose = compose(root, port, id);
     let marker = marker(root, id);
 
@@ -205,7 +276,7 @@ async fn update(
         compose.down().await?;
         let _ = fs::remove_dir_all(root.join(id));
         fs::remove_file(marker).map_err(|e| e.to_string())?;
-        return Ok(vec![]);
+        return Ok(vec![].into());
     };
 
     let services = compose.services().await?;
@@ -217,7 +288,7 @@ async fn update(
             tracing::info!(app = %id, "Stopping app");
             compose.stop().await?;
         }
-        return compose.services().await;
+        return compose.services().await.map(Update::from);
     }
 
     let deployment = deployment(app);
@@ -230,7 +301,7 @@ async fn update(
         compose.pull(&config).await?;
         compose.up(&config, true).await?;
         fs::write(&marker, deployment).map_err(|e| e.to_string())?;
-        return compose.services().await;
+        return compose.services().await.map(Update::from);
     }
 
     let config = compose.config().await?;
@@ -242,9 +313,27 @@ async fn update(
     if missing {
         tracing::info!(app = %id, "Starting app");
         compose.up(&config, false).await?;
-        return compose.services().await;
+        return compose.services().await.map(Update::from);
     }
-    Ok(services)
+
+    // Docker only restarts services that stop
+    let unhealthy: Vec<String> = services
+        .iter()
+        .filter(|s| s.health == "unhealthy" && s.state == "running")
+        .filter(|s| config.always_running.contains(&s.name) && !restarted_lately.contains(&s.name))
+        .map(|s| s.name.clone())
+        .collect();
+    if unhealthy.is_empty() {
+        return Ok(services.into());
+    }
+    for name in &unhealthy {
+        tracing::warn!(app = %id, service = %name, "Service is unhealthy, restarting it");
+        compose.restart(name).await?;
+    }
+    Ok(Update {
+        services: compose.services().await?,
+        restarted: unhealthy,
+    })
 }
 
 #[cfg(test)]
@@ -256,5 +345,32 @@ mod tests {
         assert_eq!(retry_delay(1), Duration::from_secs(20));
         assert_eq!(retry_delay(3), Duration::from_secs(80));
         assert_eq!(retry_delay(100), MAX_RETRY_DELAY);
+    }
+
+    #[test]
+    fn restarts_are_counted_until_the_service_recovers() {
+        let mut restarts = HashMap::new();
+        let key = ("app".to_string(), "web".to_string());
+        let mut services = [ServiceReport {
+            name: "web".to_string(),
+            health: "healthy".to_string(),
+            ..Default::default()
+        }];
+        let web = || vec!["web".to_string()];
+        track_restarts(&mut restarts, "app", web(), &mut services);
+        track_restarts(&mut restarts, "app", web(), &mut services);
+        assert_eq!(services[0].restarts, 2);
+        assert!(!restarts[&key].may_restart());
+
+        // Other apps do not change the count
+        track_restarts(&mut restarts, "other", vec![], &mut []);
+        restarts.get_mut(&key).unwrap().last -= Duration::from_secs(60);
+        assert!(restarts[&key].may_restart());
+        track_restarts(&mut restarts, "app", vec![], &mut services);
+        assert_eq!(restarts[&key].count, 2);
+
+        restarts.get_mut(&key).unwrap().last -= RECOVERED;
+        track_restarts(&mut restarts, "app", vec![], &mut services);
+        assert!(restarts.is_empty());
     }
 }

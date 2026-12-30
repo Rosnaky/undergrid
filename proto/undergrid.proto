@@ -267,6 +267,8 @@ message ServiceReport {
     string state = 2;
     string health = 3;
     int32 exit_code = 4;
+    // Restarts since it was last healthy for a while
+    uint32 restarts = 5;
 }
 
 // What the node of an app sees

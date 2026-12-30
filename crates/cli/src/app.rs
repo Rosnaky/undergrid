@@ -219,7 +219,15 @@ fn describe(status: &AppStatus) -> String {
             (_, "") => String::new(),
             (_, health) => format!(", {}", health),
         };
-        text += &format!("  {}: {}{}\n", service.name, service.state, detail);
+        let restarts = match service.restarts {
+            0 => String::new(),
+            1 => ", restarted once".to_string(),
+            n => format!(", restarted {} times", n),
+        };
+        text += &format!(
+            "  {}: {}{}{}\n",
+            service.name, service.state, detail, restarts
+        );
     }
     if !report.error.is_empty() {
         text += &format!("  Problem: {}\n", report.error.replace('\n', "\n    "));
