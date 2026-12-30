@@ -1,5 +1,6 @@
 use std::{
     future::Future,
+    mem::ManuallyDrop,
     sync::mpsc::{Receiver, Sender, channel},
     time::Duration,
 };
@@ -24,7 +25,8 @@ pub type Update = Box<dyn FnOnce(&mut State) + Send>;
 
 /// Runs everything that waits for the network, so that the window never does
 pub struct Net {
-    runtime: tokio::runtime::Runtime,
+    // Dropping it would wait for files that are still read
+    runtime: ManuallyDrop<tokio::runtime::Runtime>,
     ctx: Context,
     tx: Sender<Update>,
     rx: Receiver<Update>,
@@ -34,7 +36,7 @@ impl Net {
     pub fn new(ctx: Context) -> std::io::Result<Self> {
         let (tx, rx) = channel();
         Ok(Self {
-            runtime: tokio::runtime::Runtime::new()?,
+            runtime: ManuallyDrop::new(tokio::runtime::Runtime::new()?),
             ctx,
             tx,
             rx,
