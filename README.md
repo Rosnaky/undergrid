@@ -94,7 +94,7 @@ undergrid --node http://$(tailscale ip -4):7070 app status
 If it did not join, check that both machines are online in `tailscale status`, and that the token and the port are the same. New tasks and apps can now be placed on the machine, and apps that keep failing can move there. Turn off automatic sleep if it should run apps.
 
 ### Network
-The node listens only on the machine's Tailscale address, so it is not reachable from the local network or the internet. Every 10 seconds it looks for agents on the other online machines of the tailnet, on the same port.
+The node listens only on the machine's Tailscale address, so it is not reachable from the local network or the internet. Every 10 seconds it looks for agents on the other online machines of the tailnet, on the same port. Once it belongs to a cluster, it does not start without an address that the others can reach.
 
 The token is not encrypted by Undergrid itself. Tailscale encrypts all traffic, so only use `--bind` on networks you trust. Nodes send the token to every online machine of the tailnet while looking for agents, so do not use a tailnet with machines of people you do not trust.
 
@@ -260,6 +260,7 @@ The cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes no
 ```
 undergrid --node http://<NODE_IP>:7070 node remove <hostname>
 ```
+A node that is left alone and should only use `--bind 127.0.0.1` does not start while it remembers the others. If they are gone for good, delete `raft-<PORT>.json` in its `~/.undergrid` and start it again. Its jobs and apps are kept.
 
 ### Joining two clusters
 Two nodes that both have jobs or apps from before do not join, since one side would lose them. To join anyway, choose the node whose jobs and apps you can lose, stop its agent, delete `jobs-<PORT>.bin` and `raft-<PORT>.json` in its `~/.undergrid`, and start it again. The volumes of its apps are kept.

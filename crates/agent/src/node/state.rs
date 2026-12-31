@@ -90,6 +90,23 @@ impl NodeState {
     /// Restore the state saved in `dir` and keep saving to it
     pub fn load(&mut self, dir: &Path) -> io::Result<()> {
         let (storage, jobs) = Storage::open(dir, self.port, &mut self.raft)?;
+        let is_local = self.bind_address.starts_with("127.");
+        if let Some(peer) = self
+            .raft
+            .peers
+            .iter()
+            .find(|p| is_local && !self.can_reach(&p.ip_address))
+        {
+            return Err(io::Error::other(format!(
+                "This node only has the address {}, but its cluster has nodes on other machines like {} ({}). \
+                 Start Tailscale, or use --bind with an address they can reach. \
+                 If all of them are gone for good, delete {}",
+                self.bind_address,
+                peer.hostname,
+                peer.ip_address,
+                dir.join(format!("raft-{}.json", self.port)).display()
+            )));
+        }
         if let Some(request) = jobs {
             self.cluster_id = Some(request.cluster_id).filter(|id| !id.is_empty());
             let jobs = request
@@ -103,6 +120,11 @@ impl NodeState {
         self.storage = Some(storage);
         self.data_dir = dir.to_path_buf();
         Ok(())
+    }
+
+    /// 127.0.0.1 is a different machine for every node
+    pub fn can_reach(&self, ip: &str) -> bool {
+        ip.starts_with("127.") == self.bind_address.starts_with("127.")
     }
 
     pub fn apps_dir(&self) -> PathBuf {
