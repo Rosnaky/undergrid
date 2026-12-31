@@ -88,6 +88,14 @@ impl Compose {
         self.without_config(&["stop"]).await.map(|_| ())
     }
 
+    pub async fn pause(&self) -> Result<(), String> {
+        self.without_config(&["pause"]).await.map(|_| ())
+    }
+
+    pub async fn unpause(&self) -> Result<(), String> {
+        self.without_config(&["unpause"]).await.map(|_| ())
+    }
+
     /// Remove the containers but keep the volumes
     pub async fn down(&self) -> Result<(), String> {
         self.without_config(&["down", "--remove-orphans"])
@@ -105,6 +113,19 @@ impl Compose {
                 "{{.Label \"com.docker.compose.volume\"}} {{.Name}}",
             ]);
         Ok(pairs(&output(cmd, None, TIMEOUT).await?).collect())
+    }
+
+    /// Create a volume that is not in the compose file
+    pub async fn create_volume(&self, name: &str) -> Result<String, String> {
+        let volume = format!("{}_{}", self.project, name);
+        let mut cmd = docker();
+        cmd.args(["volume", "create", "--label"])
+            .arg(format!("com.docker.compose.project={}", self.project))
+            .arg("--label")
+            .arg(format!("com.docker.compose.volume={}", name))
+            .arg(&volume);
+        output(cmd, None, TIMEOUT).await?;
+        Ok(volume)
     }
 
     /// Docker's name and the path of each mounted volume

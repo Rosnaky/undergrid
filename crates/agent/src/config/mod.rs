@@ -7,11 +7,20 @@ use uuid::Uuid;
 
 use crate::config::config_error::ConfigError;
 
+pub const DEFAULT_COPY_SPACE_GB: u64 = 10;
+
+fn default_copy_space() -> u64 {
+    DEFAULT_COPY_SPACE_GB
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub node_id: String,
     pub port: u16,
     pub heartbeat_interval_secs: u64,
+    /// Disk space for copies of apps
+    #[serde(default = "default_copy_space")]
+    pub backup_space_gb: u64,
 }
 
 impl NodeConfig {
@@ -51,6 +60,7 @@ impl NodeConfig {
             node_id: Uuid::new_v4().to_string(),
             port: 7070,
             heartbeat_interval_secs: 5,
+            backup_space_gb: DEFAULT_COPY_SPACE_GB,
         };
 
         // Ensure ~/.undergrid/ directory exists

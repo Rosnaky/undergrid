@@ -12,13 +12,13 @@ use tokio::sync::{
     OwnedMutexGuard,
     mpsc::{self, Sender},
 };
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Code, Request, Status, Streaming};
 
 use crate::{
     apps::{
         data::{self, AppData},
-        deployment,
+        deployment, needs_empty_check, needs_restore,
     },
     client::client_pool::Client,
     server::node_agent::NodeAgentService,
@@ -31,32 +31,32 @@ const SPARE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Keep the old volumes for a while in case the app breaks after a move
 const SPARE_MIN_AGE: Duration = Duration::from_secs(600);
 
-fn failed(error: impl Into<String>) -> Status {
+pub(super) fn failed(error: impl Into<String>) -> Status {
     Status::failed_precondition(error)
 }
 
 impl NodeAgentService {
     /// Nothing else changes the app on this node while the lock is held
-    async fn lock_app(&self, id: &str) -> Result<OwnedMutexGuard<()>, Status> {
+    pub(super) async fn lock_app(&self, id: &str) -> Result<OwnedMutexGuard<()>, Status> {
         let lock = self.state.write().await.app_lock(id);
         tokio::time::timeout(LOCK_TIMEOUT, lock.lock_owned())
             .await
             .map_err(|_| failed("The app is busy, try again later"))
     }
 
-    async fn app_data(&self, id: &str) -> AppData {
+    pub(super) async fn app_data(&self, id: &str) -> AppData {
         let s = self.state.read().await;
         AppData::new(&s.apps_dir(), s.port, id)
     }
 
-    async fn find_app(&self, id: &str) -> Result<App, Status> {
+    pub(super) async fn find_app(&self, id: &str) -> Result<App, Status> {
         let s = self.state.read().await;
         let app = s.orchestrator.apps.get(id).cloned();
         app.ok_or_else(|| Status::not_found(format!("Unknown app {}", id)))
     }
 
     /// An app that this node runs
-    async fn own_app(&self, id: &str) -> Result<(App, AppData), Status> {
+    pub(super) async fn own_app(&self, id: &str) -> Result<(App, AppData), Status> {
         let (app, data) = self.placed_app(id).await?;
         // A stopped app that was moved never started here
         if app.running && !data.is_deployed(&app) {
@@ -67,6 +67,17 @@ impl NodeAgentService {
 
     /// An app on this node that may never have started
     async fn placed_app(&self, id: &str) -> Result<(App, AppData), Status> {
+        let (app, data) = self.app_here(id).await?;
+        if needs_restore(&self.state.read().await.apps_dir(), &app) {
+            return Err(failed("The data of the app is still being brought back"));
+        }
+        if needs_empty_check(&self.state.read().await.apps_dir(), &app) {
+            return Err(failed("The app has not started yet, check its status"));
+        }
+        Ok((app, data))
+    }
+
+    pub(super) async fn app_here(&self, id: &str) -> Result<(App, AppData), Status> {
         let app = self.find_app(id).await?;
         if app.node_id != self.state.read().await.raft.node_id {
             return Err(failed("The app is on another node, try again"));
@@ -76,7 +87,7 @@ impl NodeAgentService {
     }
 
     /// Start an app again after its data was copied
-    async fn resume(&self, app: &App, data: &AppData) -> Result<(), String> {
+    pub(super) async fn resume(&self, app: &App, data: &AppData) -> Result<(), String> {
         let running = self.find_app(&app.id).await.is_ok_and(|a| a.running);
         if running { data.start().await } else { Ok(()) }
     }
@@ -104,6 +115,7 @@ impl NodeAgentService {
                 Err(e)
             }
         };
+        self.state.write().await.changed_apps.insert(app.id.clone());
         let resumed = self.resume(&app, &data).await;
         result.map_err(failed)?;
         resumed.map_err(|e| {
@@ -142,10 +154,14 @@ impl NodeAgentService {
 
     pub(super) async fn move_app_away(&self, req: MoveAppRequest) -> Result<(), Status> {
         let _lock = self.lock_app(&req.app_id).await?;
-        let (app, data) = self.placed_app(&req.app_id).await?;
+        let (app, data) = self.app_here(&req.app_id).await?;
+        let is_restoring = needs_restore(&self.state.read().await.apps_dir(), &app);
+        if !is_restoring {
+            self.placed_app(&req.app_id).await?;
+        }
         let is_failing = (self.state.read().await).is_failing(&app.id, &app.node_id);
         // A failing app may never have started
-        if !is_failing {
+        if !is_failing && !is_restoring {
             self.own_app(&req.app_id).await?;
         }
         let (target_id, addr) = {
@@ -164,6 +180,20 @@ impl NodeAgentService {
                 _ => return Err(failed("Several nodes have this name, use the node ID")),
             }
         };
+        let assign = AssignAppRequest {
+            app_id: app.id.clone(),
+            from_node_id: app.node_id.clone(),
+            to_node_id: target_id,
+            created_ms: app.created_ms,
+            deployment: deployment(&app),
+            restore: app.restore.filter(|_| is_restoring),
+        };
+        if is_restoring {
+            // There is no data here yet, the other node uses the copy
+            self.assign(assign).await?;
+            self.wait_until_moved(&app).await;
+            return Ok(());
+        }
         if let Some(path) = data.unnamed_volume().await.map_err(failed)? {
             return Err(failed(format!(
                 "The data in {} would be lost, add a named volume for it in docker-compose.yml",
@@ -182,14 +212,8 @@ impl NodeAgentService {
         }
 
         // From here on the volumes on this node are the copy
-        let assign = AssignAppRequest {
-            app_id: app.id.clone(),
-            from_node_id: app.node_id.clone(),
-            to_node_id: target_id,
-            created_ms: app.created_ms,
-            deployment: deployment(&app),
-        };
-        let result = match data.mark_spare(&app) {
+        let newest = self.newest_copy(&app).await.map_or(0, |(c, _)| c.taken_ms);
+        let result = match data.mark_spare(&app, Some(newest)) {
             Ok(()) => self.assign(assign).await,
             Err(e) => Err(failed(e)),
         };
@@ -198,11 +222,15 @@ impl NodeAgentService {
             let _ = self.resume(&app, &data).await;
             return Err(e);
         }
-        // Until this node knows about the move it would start the app again
+        self.wait_until_moved(&app).await;
+        Ok(())
+    }
+
+    /// Until this node knows about the move it would start the app again
+    async fn wait_until_moved(&self, app: &App) {
         while (self.find_app(&app.id).await).is_ok_and(|a| a.node_id == app.node_id) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(())
     }
 
     /// Repeat until the answer is certain, or the app could run on both nodes
@@ -232,19 +260,8 @@ impl NodeAgentService {
             if current.is_none_or(|a| a.node_id == s.raft.node_id) {
                 return Err(failed("The app is already on this node or unknown"));
             }
-            let free = s.free_resources();
-            let has_room = free.iter().any(|node| {
-                node.node_id == s.raft.node_id
-                    && node.available_cpu >= app.cpu_cores
-                    && node.available_memory_bytes >= app.memory_bytes
-                    && node.available_disk_bytes >= app.disk_bytes
-                    && (!app.gpu || node.available_gpu > 0)
-            });
-            if !has_room {
-                return Err(failed(format!(
-                    "{} does not have enough free CPU, memory, disk or a GPU",
-                    s.hostname
-                )));
+            if !s.has_room(&s.raft.node_id, &app) {
+                return Err(failed(no_room(&s.hostname)));
             }
         }
         let data = self.app_data(&app.id).await;
@@ -258,14 +275,10 @@ impl NodeAgentService {
         if let Some(volume) = volumes.into_values().next()
             && !has_copy
         {
-            return Err(failed(format!(
-                "The node still has older data of this app. \
-                 If you do not need it, remove it there with: docker volume rm {}",
-                volume
-            )));
+            return Err(failed(data::older_data(&volume)));
         }
 
-        data.mark_spare(&app).map_err(failed)?;
+        data.mark_spare(&app, None).map_err(failed)?;
         let result = self.receive_volumes(&app, &data, &mut stream, &tx).await;
         let cleaned = match &result {
             Err(_) if !has_copy => data.remove_volumes().await,
@@ -287,17 +300,7 @@ impl NodeAgentService {
         tx.send(Ok(ReceiveAppResponse {}))
             .await
             .map_err(|_| "The other node stopped the move")?;
-        let mut volumes = Vec::new();
-        if let Err(e) = extract_volumes(data, stream, &mut volumes).await {
-            for volume in &volumes {
-                data::discard(volume).await;
-            }
-            return Err(e);
-        }
-        for volume in &volumes {
-            data::swap(volume, true).await?;
-        }
-        Ok(())
+        fill_volumes(data, stream).await
     }
 
     /// Delete old volumes once their app is healthy on its new node
@@ -341,16 +344,41 @@ impl NodeAgentService {
     }
 }
 
+pub(super) fn no_room(hostname: &str) -> String {
+    format!(
+        "{} does not have enough free CPU, memory, disk or a GPU",
+        hostname
+    )
+}
+
+/// Replace the files of all volumes once everything has arrived
+pub(super) async fn fill_volumes(
+    data: &AppData,
+    stream: &mut (impl Stream<Item = Result<VolumeData, Status>> + Unpin),
+) -> Result<(), String> {
+    let mut volumes = Vec::new();
+    if let Err(e) = extract_volumes(data, stream, &mut volumes).await {
+        for volume in &volumes {
+            data::discard(volume).await;
+        }
+        return Err(e);
+    }
+    for volume in &volumes {
+        data::swap(volume, true).await?;
+    }
+    Ok(())
+}
+
 /// Collects the volumes that arrived completely
 async fn extract_volumes(
     data: &AppData,
-    stream: &mut Streaming<VolumeData>,
+    stream: &mut (impl Stream<Item = Result<VolumeData, Status>> + Unpin),
     volumes: &mut Vec<String>,
 ) -> Result<(), String> {
     loop {
         match next_part(stream).await? {
             Part::Target(target) => {
-                let volume = data.volume(&target.volume).await?;
+                let volume = data.volume_or_create(&target.volume).await?;
                 data::extract(&volume, stream).await?;
                 volumes.push(volume);
             }
@@ -374,7 +402,7 @@ async fn send_app(mut client: Client, app: &App, data: &AppData) -> Result<(), S
     replies.message().await?.ok_or_else(incomplete)?;
 
     data.stop().await.map_err(failed)?;
-    if let Err(e) = send_volumes(app, data, &tx).await {
+    if let Err(e) = send_volumes(app, data, &tx, identity).await {
         // Only the other node knows why it ended the transfer
         if !tx.is_closed() {
             return Err(failed(e));
@@ -388,7 +416,12 @@ async fn send_app(mut client: Client, app: &App, data: &AppData) -> Result<(), S
     Ok(())
 }
 
-async fn send_volumes(app: &App, data: &AppData, tx: &Sender<VolumeData>) -> Result<(), String> {
+pub(super) async fn send_volumes<T>(
+    app: &App,
+    data: &AppData,
+    tx: &Sender<T>,
+    wrap: fn(VolumeData) -> T,
+) -> Result<(), String> {
     for (name, volume) in data.volumes().await? {
         let target = VolumeTarget {
             app_id: app.id.clone(),
@@ -396,10 +429,10 @@ async fn send_volumes(app: &App, data: &AppData, tx: &Sender<VolumeData>) -> Res
             keep_owners: true,
             replace: true,
         };
-        send_part(Part::Target(target), tx, identity).await?;
-        data::export(&volume, tx, identity).await?;
+        send_part(Part::Target(target), tx, wrap).await?;
+        data::export(&volume, tx, wrap).await?;
     }
-    send_part(Part::Complete(true), tx, identity).await
+    send_part(Part::Complete(true), tx, wrap).await
 }
 
 fn is_healthy(status: &AppStatus) -> bool {

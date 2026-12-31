@@ -5,13 +5,26 @@ use std::{
     sync::Arc,
 };
 
-use mesh::undergrid::{AppReport, JobSnapshot, NodeInfo, ReplicateJobsRequest, ResourceSnapshot};
+use mesh::undergrid::{
+    App, AppReport, CopySource, JobSnapshot, NodeCopies, NodeInfo, ReplicateJobsRequest,
+    ResourceSnapshot,
+};
 use raft::{DataVersion, RaftNode, Role};
 use runtime::job::Job;
 use scheduler::NodeResources;
 use tokio::{sync::Mutex, time::Instant};
 
-use crate::{node::storage::Storage, orchestrator::Orchestrator, system::SystemSnapshot};
+use crate::{
+    apps::copies, config::DEFAULT_COPY_SPACE_GB, node::storage::Storage,
+    orchestrator::Orchestrator, system::SystemSnapshot,
+};
+
+/// Copies of apps on each node, only up to date on the leader
+#[derive(Default)]
+pub struct ClusterCopies {
+    pub term: u64,
+    pub nodes: HashMap<String, NodeCopies>,
+}
 
 pub struct NodeState {
     pub hostname: String,
@@ -23,11 +36,15 @@ pub struct NodeState {
     pub running_tasks: Vec<String>,
     pub app_reports: HashMap<String, AppReport>, // app_id -> latest report
     app_locks: HashMap<String, Arc<Mutex<()>>>,
-    pub moving_apps: HashSet<String>, // being moved away from a node they fail on
+    pub copies: ClusterCopies,
+    pub copy_errors: HashMap<String, String>, // app_id -> why there is no new copy
+    pub copy_limit: u64,
+    pub changed_apps: HashSet<String>, // got new files, maybe while they were stopped
+    pub moving_apps: HashSet<String>,  // being moved away from a node they fail on
     pub refused_moves: HashMap<(String, String), std::time::Instant>, // app_id and node_id
-    pub synced: bool,                 // has the leader's jobs and apps
+    pub synced: bool,                  // has the leader's jobs and apps
     pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
-    pub replicating: HashSet<String>, // node_ids being updated
+    pub replicating: HashSet<String>,  // node_ids being updated
     cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
@@ -53,6 +70,10 @@ impl NodeState {
             running_tasks: Vec::new(),
             app_reports: HashMap::new(),
             app_locks: HashMap::new(),
+            copies: ClusterCopies::default(),
+            copy_errors: HashMap::new(),
+            copy_limit: DEFAULT_COPY_SPACE_GB * 1_000_000_000,
+            changed_apps: HashSet::new(),
             moving_apps: HashSet::new(),
             refused_moves: HashMap::new(),
             synced: false,
@@ -86,6 +107,47 @@ impl NodeState {
 
     pub fn apps_dir(&self) -> PathBuf {
         self.data_dir.join(format!("apps-{}", self.port))
+    }
+
+    pub fn copies_dir(&self) -> PathBuf {
+        self.data_dir.join(format!("copies-{}", self.port))
+    }
+
+    /// None if the node is not in the cluster
+    pub fn hostname_and_addr(&self, node_id: &str) -> Option<(String, String)> {
+        if node_id == self.raft.node_id {
+            let addr = format!("http://{}:{}", self.bind_address, self.port);
+            return Some((self.hostname.clone(), addr));
+        }
+        let peer = self.raft.peers.iter().find(|p| p.node_id == node_id)?;
+        Some((peer.hostname.clone(), peer.addr()))
+    }
+
+    /// Copies on online nodes, as far as they have told this leader
+    pub fn copy_sources(&self) -> Vec<CopySource> {
+        let own_id = &self.raft.node_id;
+        let own = (own_id, copies::list(&self.copies_dir()));
+        let others = self.copies.nodes.iter();
+        others
+            .filter(|(id, _)| self.copies.term == self.raft.term && *id != own_id)
+            .map(|(id, node)| (id, node.copies.clone()))
+            .chain([own])
+            .filter_map(|(id, copies)| Some((self.hostname_and_addr(id)?, copies)))
+            .flat_map(|((hostname, address), copies)| {
+                copies.into_iter().map(move |copy| CopySource {
+                    copy: Some(copy),
+                    hostname: hostname.clone(),
+                    address: address.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether all online nodes have told this leader about their copies
+    pub fn knows_all_copies(&self) -> bool {
+        self.raft.peers.iter().all(|p| {
+            self.copies.term == self.raft.term && self.copies.nodes.contains_key(&p.node_id)
+        })
     }
 
     /// Nodes with jobs of another cluster must not join, one side would lose them
@@ -136,6 +198,13 @@ impl NodeState {
         {
             self.cluster_id = Some(uuid::Uuid::new_v4().to_string());
         }
+        let mut apps = std::mem::take(&mut self.orchestrator.apps);
+        for app in apps.values_mut() {
+            if let Some((hostname, _)) = self.hostname_and_addr(&app.node_id) {
+                app.hostname = hostname;
+            }
+        }
+        self.orchestrator.apps = apps;
         // Taken out so that the jobs can be read
         let Some(mut storage) = self.storage.take() else {
             return Ok(());
@@ -193,6 +262,16 @@ impl NodeState {
     pub fn is_failing(&self, app_id: &str, node_id: &str) -> bool {
         let report = self.app_reports.get(app_id);
         report.is_some_and(|r| r.failing && r.node_id == node_id)
+    }
+
+    pub fn has_room(&self, node_id: &str, app: &App) -> bool {
+        self.free_resources().iter().any(|node| {
+            node.node_id == node_id
+                && node.available_cpu >= app.cpu_cores
+                && node.available_memory_bytes >= app.memory_bytes
+                && node.available_disk_bytes >= app.disk_bytes
+                && (!app.gpu || node.available_gpu > 0)
+        })
     }
 
     /// Free resources of each node

@@ -30,7 +30,7 @@ impl Token {
             .join("token");
         let token = std::fs::read_to_string(&path).map_err(|e| {
             format!(
-                "Could not read the cluster token {}: {}. See 'Cluster token' in the README",
+                "Could not read the cluster token {}: {}. See 'Adding a machine' in the README",
                 path.display(),
                 e
             )

@@ -1,4 +1,5 @@
 mod compose;
+pub mod copies;
 pub mod data;
 
 use std::{
@@ -155,6 +156,29 @@ fn compose(root: &Path, port: u16, id: &str) -> Compose {
 /// Contains the running deployment, exists as long as there may be containers
 fn marker(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{}.deployed", id))
+}
+
+/// Contains the ID of the last restore that is complete
+fn restored_marker(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{}.restored", id))
+}
+
+/// Whether the data of an app still has to be brought back from a copy
+pub fn needs_restore(root: &Path, app: &App) -> bool {
+    app.restore.is_some_and(|r| {
+        let done = fs::read_to_string(restored_marker(root, &app.id));
+        done.ok() != Some(r.id.to_string())
+    })
+}
+
+fn empty_marker(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{}.empty", id))
+}
+
+/// Whether an app that has to start empty was not checked for older volumes yet
+pub fn needs_empty_check(root: &Path, app: &App) -> bool {
+    let checked = fs::read_to_string(empty_marker(root, &app.id));
+    app.empty && checked.ok() != Some(app.created_ms.to_string())
 }
 
 fn local_apps(root: &Path) -> Vec<String> {
@@ -336,14 +360,28 @@ async fn update(
         return Ok(vec![].into());
     };
 
-    AppData::new(root, port, id).claim_spare(app).await?;
+    if needs_restore(root, app) {
+        return Ok(vec![].into());
+    }
+    let data = AppData::new(root, port, id);
+    if needs_empty_check(root, app) {
+        if let Err(e) = data.make_room().await {
+            // Volumes in use cannot be deleted
+            compose.down().await?;
+            return Err(e);
+        }
+        fs::write(empty_marker(root, id), app.created_ms.to_string()).map_err(|e| e.to_string())?;
+    }
+    data.claim_spare(app).await?;
 
-    let services = compose.services().await?;
+    let mut services = compose.services().await?;
+    if services.iter().any(|s| s.state == "paused") {
+        // The agent stopped while it copied the app
+        compose.unpause().await?;
+        services = compose.services().await?;
+    }
     if !app.running {
-        if services
-            .iter()
-            .any(|s| s.state != "exited" && s.state != "created")
-        {
+        if is_running(&services) {
             tracing::info!(app = %id, "Stopping app");
             compose.stop().await?;
         }
@@ -401,6 +439,12 @@ async fn update(
         restarted: unhealthy,
         is_broken,
     })
+}
+
+fn is_running(services: &[ServiceReport]) -> bool {
+    services
+        .iter()
+        .any(|s| s.state != "exited" && s.state != "created")
 }
 
 fn is_broken(services: &[ServiceReport], always_running: &[String]) -> Option<bool> {

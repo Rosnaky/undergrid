@@ -7,15 +7,16 @@ use std::{
 use mesh::undergrid::{
     AddPeerRequest, AddPeerResponse, App, AppAction, AppStatus, AppendEntriesRequest,
     AppendEntriesResponse, AssignAppRequest, AssignAppResponse, ChangeAppRequest,
-    ChangeAppResponse, DeployAppRequest, DispatchTaskRequest, DispatchTaskResponse,
-    ForgetNodeRequest, ForgetNodeResponse, GetAppLogsRequest, GetAppLogsResponse, GetAppsRequest,
-    GetAppsResponse, GetJobStatusRequest, GetJobStatusResponse, GetNodesRequest, GetNodesResponse,
-    HeartbeatRequest, HeartbeatResponse, MoveAppRequest, MoveAppResponse, PingRequest,
-    PingResponse, PullVolumeRequest, PushVolumeResponse, ReceiveAppResponse, RegisterRequest,
-    RegisterResponse, RemovePeerRequest, RemovePeerResponse, ReplicateJobsRequest,
-    ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse, SubmitJobRequest,
-    SubmitJobResponse, UpdateNodeRequest, UpdateNodeResponse, VolumeData, VoteRequest,
-    VoteResponse, node_agent_server::NodeAgent,
+    ChangeAppResponse, CopyInfo, DeleteCopyResponse, DeployAppRequest, DispatchTaskRequest,
+    DispatchTaskResponse, ForgetAppRequest, ForgetNodeRequest, ForgetNodeResponse,
+    GetAppLogsRequest, GetAppLogsResponse, GetAppsRequest, GetAppsResponse, GetJobStatusRequest,
+    GetJobStatusResponse, GetNodesRequest, GetNodesResponse, HeartbeatRequest, HeartbeatResponse,
+    MoveAppRequest, MoveAppResponse, NextCopyRequest, NextCopyResponse, PingRequest, PingResponse,
+    PullVolumeRequest, PushVolumeResponse, ReceiveAppResponse, RegisterRequest, RegisterResponse,
+    RemoveAppRequest, RemoveAppResponse, RemovePeerRequest, RemovePeerResponse,
+    ReplicateJobsRequest, ReplicateJobsResponse, ReportTaskResultRequest, ReportTaskResultResponse,
+    RestoreAppRequest, SubmitJobRequest, SubmitJobResponse, UpdateNodeRequest, UpdateNodeResponse,
+    VolumeData, VoteRequest, VoteResponse, node_agent_server::NodeAgent,
 };
 use raft::{DataVersion, RaftMessage, Role};
 use runtime::{
@@ -35,7 +36,10 @@ use crate::{
         get_job_status, ping, remove_peer, report_task_result, submit_job,
     },
     node::state::NodeState,
-    orchestrator::{Orchestrator, orchestrator_error::OrchestratorError, task_key},
+    orchestrator::{
+        Orchestrator, is_valid_app_id, orchestrator_error::OrchestratorError, task_key,
+    },
+    server::{app_copies::COPIES_UNKNOWN, app_data::no_room},
     system::SystemSnapshot,
     update,
 };
@@ -96,7 +100,7 @@ impl NodeAgentService {
     }
 
     /// Change the apps as the leader and wait until a majority knows
-    async fn change_apps(
+    pub(super) async fn change_apps(
         &self,
         change: impl FnOnce(&mut Orchestrator) -> Result<(), OrchestratorError>,
     ) -> Result<Response<ChangeAppResponse>, Status> {
@@ -135,6 +139,13 @@ impl NodeAgentService {
             Err(e) => Err(e),
         })
     }
+}
+
+/// The ID is used in a path
+fn checked_copy(request: Request<CopyInfo>) -> Result<CopyInfo, Status> {
+    Some(request.into_inner())
+        .filter(|copy| is_valid_app_id(&copy.app_id))
+        .ok_or_else(|| Status::invalid_argument("Invalid app ID"))
 }
 
 fn save_failed(e: std::io::Error) -> Status {
@@ -799,20 +810,16 @@ impl NodeAgent for NodeAgentService {
             .apps
             .values()
             .map(|app| {
-                let (hostname, address) = if app.node_id == s.raft.node_id {
-                    let address = format!("http://{}:{}", s.bind_address, s.port);
-                    (Some(&s.hostname), Some(address))
-                } else {
-                    let node = s.raft.peers.iter().find(|p| p.node_id == app.node_id);
-                    (node.map(|p| &p.hostname), node.map(|p| p.addr()))
-                };
+                let (hostname, address) = s.hostname_and_addr(&app.node_id).unzip();
                 AppStatus {
                     app: Some(App {
                         bundle: vec![],
                         ..app.clone()
                     }),
-                    hostname: hostname.unwrap_or(&app.node_id).clone(),
                     online: hostname.is_some(),
+                    hostname: hostname
+                        .or_else(|| Some(app.hostname.clone()).filter(|h| !h.is_empty()))
+                        .unwrap_or_else(|| app.node_id.clone()),
                     report: s
                         .app_reports
                         .get(&app.id)
@@ -822,7 +829,12 @@ impl NodeAgent for NodeAgentService {
                 }
             })
             .collect();
-        Ok(Response::new(GetAppsResponse { apps }))
+        let errors = s.copies.nodes.values().flat_map(|n| n.errors.clone());
+        Ok(Response::new(GetAppsResponse {
+            apps,
+            copies: s.copy_sources(),
+            copy_errors: errors.collect(),
+        }))
     }
 
     async fn get_app_logs(
@@ -939,6 +951,16 @@ impl NodeAgent for NodeAgentService {
                 _ => Status::failed_precondition("The other node left the cluster"),
             });
         }
+        // Otherwise the new node has checked this before it got the data
+        if req.restore.is_some() {
+            let s = self.state.read().await;
+            let app = s.orchestrator.apps.get(&req.app_id);
+            if let Some(app) = app.filter(|a| a.node_id != req.to_node_id)
+                && !s.has_room(&req.to_node_id, app)
+            {
+                return Err(Status::failed_precondition(no_room("The other node")));
+            }
+        }
         let assign = |o: &mut Orchestrator| {
             o.assign_app(&req)?;
             if is_failing {
@@ -951,6 +973,108 @@ impl NodeAgent for NodeAgentService {
             Ok(false) => Err(Status::unavailable("A majority of nodes did not confirm")),
             Err(e) => Err(Status::failed_precondition(e.to_string())),
         }
+    }
+
+    async fn remove_app(
+        &self,
+        request: Request<RemoveAppRequest>,
+    ) -> Result<Response<RemoveAppResponse>, Status> {
+        let service = self.clone();
+        tokio::spawn(async move { service.remove(request.into_inner()).await })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(RemoveAppResponse {}))
+    }
+
+    async fn restore_app(
+        &self,
+        request: Request<RestoreAppRequest>,
+    ) -> Result<Response<ChangeAppResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut leader) = self.leader().await? {
+            return leader.restore_app(req).await;
+        }
+        self.bring_back(req).await
+    }
+
+    async fn forget_app(
+        &self,
+        request: Request<ForgetAppRequest>,
+    ) -> Result<Response<ChangeAppResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut leader) = self.leader().await? {
+            return leader.forget_app(req).await;
+        }
+        let (is_live, sources) = {
+            let s = self.state.read().await;
+            if !s.knows_all_copies() {
+                return Err(Status::unavailable(COPIES_UNKNOWN));
+            }
+            let app = s.orchestrator.apps.get(&req.app_id);
+            (
+                app.is_some_and(|a| a.created_ms == req.created_ms),
+                s.copy_sources(),
+            )
+        };
+        if is_live {
+            return Err(Status::failed_precondition("Remove the app first"));
+        }
+        for source in sources {
+            let Some(copy) = source.copy else { continue };
+            if (&copy.app_id, copy.created_ms) != (&req.app_id, req.created_ms) {
+                continue;
+            }
+            let mut node = self
+                .client_pool
+                .get(&source.address)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            node.delete_copy(copy.clone()).await?;
+            let mut s = self.state.write().await;
+            for node in s.copies.nodes.values_mut() {
+                node.copies.retain(|c| *c != copy);
+            }
+        }
+        Ok(Response::new(ChangeAppResponse {
+            accepted: true,
+            error: String::new(),
+        }))
+    }
+
+    async fn next_copy(
+        &self,
+        request: Request<NextCopyRequest>,
+    ) -> Result<Response<NextCopyResponse>, Status> {
+        let req = request.into_inner();
+        if let Some(mut leader) = self.leader().await? {
+            return leader.next_copy(req).await;
+        }
+        self.decide_next_copy(req).await.map(Response::new)
+    }
+
+    type FetchCopyStream = ReceiverStream<Result<VolumeData, Status>>;
+
+    async fn fetch_copy(
+        &self,
+        request: Request<CopyInfo>,
+    ) -> Result<Response<Self::FetchCopyStream>, Status> {
+        let copy = checked_copy(request)?;
+        let dir = self.state.read().await.copies_dir();
+        let stream = apps::copies::read(&apps::copies::path(&dir, &copy))
+            .await
+            .map_err(|e| Status::not_found(e.to_string()))?;
+        Ok(Response::new(stream))
+    }
+
+    async fn delete_copy(
+        &self,
+        request: Request<CopyInfo>,
+    ) -> Result<Response<DeleteCopyResponse>, Status> {
+        let copy = checked_copy(request)?;
+        self.delete_own_copy(&copy)
+            .await
+            .map_err(Status::internal)?;
+        Ok(Response::new(DeleteCopyResponse {}))
     }
 
     async fn get_job_status(

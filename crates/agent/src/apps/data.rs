@@ -12,11 +12,12 @@ use mesh::{
     undergrid::{App, VolumeData, volume_data::Part},
 };
 use tokio::{process::Command, sync::mpsc::Sender};
-use tonic::Streaming;
+use tokio_stream::Stream;
+use tonic::Status;
 
 use crate::apps::{
     compose::{Compose, START_TIMEOUT, docker, output},
-    deployment, marker,
+    deployment, marker, restored_marker,
 };
 
 /// Reads and writes volumes, since their files belong to the users of the containers
@@ -97,6 +98,14 @@ impl AppData {
         })
     }
 
+    /// Docker keeps volumes that were taken out of the compose file, so copies contain them too
+    pub async fn volume_or_create(&self, name: &str) -> Result<String, String> {
+        match self.volumes().await?.remove(name) {
+            Some(volume) => Ok(volume),
+            None => self.compose.create_volume(name).await,
+        }
+    }
+
     /// Data that would be left behind, since it is not in a named volume
     pub async fn unnamed_volume(&self) -> Result<Option<String>, String> {
         let volumes = self.volumes().await?;
@@ -116,6 +125,19 @@ impl AppData {
         self.compose.up(&config, false).await
     }
 
+    /// Containers can run on for minutes after `app stop`
+    pub async fn is_running(&self) -> Result<bool, String> {
+        Ok(super::is_running(&self.compose.services().await?))
+    }
+
+    pub async fn pause(&self) -> Result<(), String> {
+        self.compose.pause().await
+    }
+
+    pub async fn unpause(&self) -> Result<(), String> {
+        self.compose.unpause().await
+    }
+
     /// Create the containers and volumes without starting anything
     pub async fn prepare(&self, token: &Token, app: &App) -> Result<(), String> {
         let bundle = secrets::open(token, &self.id, &app.bundle)?;
@@ -129,6 +151,7 @@ impl AppData {
     pub async fn clear(&self) -> Result<(), String> {
         self.compose.down().await?;
         let _ = fs::remove_dir_all(self.root.join(&self.id));
+        ignore_missing(fs::remove_file(restored_marker(&self.root, &self.id)))?;
         ignore_missing(fs::remove_file(marker(&self.root, &self.id)))
     }
 
@@ -144,16 +167,41 @@ impl AppData {
 
     /// Creation time of the app if its volumes here are only a spare copy
     pub fn spare(&self) -> Option<u64> {
-        fs::read_to_string(self.spare_marker()).ok()?.parse().ok()
+        let marker = fs::read_to_string(self.spare_marker()).ok()?;
+        marker.split_whitespace().next()?.parse().ok()
     }
 
-    pub fn mark_spare(&self, app: &App) -> Result<(), String> {
+    /// The spare volumes are newer than copies up to this time, None if they may be incomplete
+    pub fn spare_newer_than(&self) -> Option<u64> {
+        let marker = fs::read_to_string(self.spare_marker()).ok()?;
+        marker.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    pub fn mark_spare(&self, app: &App, newer_than: Option<u64>) -> Result<(), String> {
         fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
-        fs::write(self.spare_marker(), app.created_ms.to_string()).map_err(|e| e.to_string())
+        let newer_than = newer_than.map_or(String::new(), |t| format!(" {}", t));
+        let marker = format!("{}{}", app.created_ms, newer_than);
+        fs::write(self.spare_marker(), marker).map_err(|e| e.to_string())
     }
 
     pub fn unmark_spare(&self) -> Result<(), String> {
         ignore_missing(fs::remove_file(self.spare_marker()))
+    }
+
+    /// Delete spare volumes, and refuse if there are others
+    pub async fn make_room(&self) -> Result<(), String> {
+        if self.spare().is_some() {
+            self.remove_volumes().await?;
+        }
+        match self.volumes().await?.into_values().next() {
+            Some(volume) => Err(older_data(&volume)),
+            None => Ok(()),
+        }
+    }
+
+    pub fn mark_restored(&self, app: &App) -> Result<(), String> {
+        let id = app.restore.unwrap_or_default().id;
+        fs::write(restored_marker(&self.root, &self.id), id.to_string()).map_err(|e| e.to_string())
     }
 
     /// The app runs here now, so its volumes are not a spare copy anymore
@@ -169,6 +217,14 @@ impl AppData {
     fn spare_marker(&self) -> PathBuf {
         self.root.join(format!("{}.spare", self.id))
     }
+}
+
+pub fn older_data(volume: &str) -> String {
+    format!(
+        "The node still has older data of this app. \
+         If you do not need it, remove it there with: docker volume rm {}",
+        volume
+    )
 }
 
 /// Apps with a spare copy that is at least this old
@@ -234,7 +290,10 @@ pub async fn export<T>(
 }
 
 /// Write a tar file next to the current files of a volume
-pub async fn extract(volume: &str, stream: &mut Streaming<VolumeData>) -> Result<(), String> {
+pub async fn extract(
+    volume: &str,
+    stream: &mut (impl Stream<Item = Result<VolumeData, Status>> + Unpin),
+) -> Result<(), String> {
     let mut child = helper(volume, EXTRACT)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

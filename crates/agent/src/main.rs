@@ -119,6 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let mut s = state.write().await;
         s.last_snapshot = Some(system_snapshot.clone());
+        s.copy_limit = config.backup_space_gb.saturating_mul(1_000_000_000);
 
         if let Err(e) = s.load(&NodeConfig::dir()?) {
             tracing::error!("Failed to load the saved state: {}", e);
@@ -145,6 +146,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(node_id = %config.node_id, %addr, "Undergrid node starting");
 
     tokio::spawn(service.clone().run_spare_cleanup());
+    tokio::spawn(service.clone().run_copies());
+    tokio::spawn(service.clone().run_restores());
     let grpc_handle = tokio::spawn(
         tonic::transport::Server::builder()
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(10)))
