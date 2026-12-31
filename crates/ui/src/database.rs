@@ -11,11 +11,16 @@ pub const PAGE: usize = 50;
 const CUT: char = '\u{1c}';
 const MAX_SHOWN: usize = 2000;
 
+/// Less than the 60 seconds of the agent, which does not stop psql in the container.
+/// It would still save the changes after the error
+const MAX_SECONDS: u32 = if cfg!(test) { 15 } else { 50 };
+
 /// Only the server in this container, some images also have a client for another one
 const PSQL: &str = r#"unset PGHOST PGHOSTADDR PGUSER PGDATABASE PGSERVICE
 export PGCLIENTENCODING=UTF8
 user="${POSTGRES_USER:-postgres}"
-exec psql -X -v ON_ERROR_STOP=1 -v VERBOSITY=terse -1 -U "$user" -d "${POSTGRES_DB:-$user}" "$@""#;
+limit=$(command -v timeout)
+exec ${limit:+timeout $MAX_SECONDS} psql -X -v ON_ERROR_STOP=1 -v VERBOSITY=terse -1 -U "$user" -d "${POSTGRES_DB:-$user}" "$@""#;
 const IS_POSTGRES: &str = "unset PGHOST PGHOSTADDR; pg_isready -q";
 
 #[derive(Clone, PartialEq, Debug)]
@@ -144,10 +149,16 @@ impl Database {
         let read_only = if writable { "off" } else { "on" };
         let script = format!(
             "export PGOPTIONS='-c default_transaction_read_only={} -c statement_timeout=45s \
-             -c standard_conforming_strings=on'\n{}",
-            read_only, PSQL
+             -c standard_conforming_strings=on'\nMAX_SECONDS={}\n{}",
+            read_only, MAX_SECONDS, PSQL
         );
-        run_in_service(client, app, service, &script, args, sql.into_bytes()).await
+        let response =
+            run_in_service(client, app, service, &script, args, sql.into_bytes()).await?;
+        // Of timeout, the second one in Alpine
+        if [124, 143].contains(&response.exit_code) {
+            return Err("This took too long, nothing was changed".into());
+        }
+        Ok(response)
     }
 
     async fn query(&self, client: &mut Client, app: &str, sql: String) -> Result<Vec<Row>, Error> {

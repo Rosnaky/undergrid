@@ -201,7 +201,8 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
                    CREATE TABLE child (id REFERENCES parent ON DELETE CASCADE); \
                    INSERT INTO child VALUES (1);";
         remote.sql(sql, true).await.unwrap();
-        let late = format!("SELECT 1; PRAGMA foreign_keys = OFF; {rebuild}");
+        let comments = "/* old */\n".repeat(40);
+        let late = format!("{comments}SELECT 1; PRAGMA foreign_keys = OFF; {rebuild}");
         let error = remote.sql(&late, true).await.unwrap_err();
         assert!(error.contains("before all other SQL"));
         let sql = format!("-- new table\nPRAGMA foreign_keys=OFF; {rebuild}");
@@ -214,6 +215,14 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
                    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000000) \
                    SELECT count(*) FROM n; DROP TABLE odd;";
         remote.sql(sql, true).await.unwrap();
+    }
+
+    // Each statement is fast enough, but not all of them
+    if blob == "BYTEA" {
+        let sql = "INSERT INTO no_key VALUES ('late'); SELECT pg_sleep(8); SELECT pg_sleep(8);";
+        let error = remote.sql(sql, true).await.unwrap_err();
+        assert!(error.contains("too long"), "{}", error);
+        sleep(Duration::from_secs(3)).await;
     }
 
     // Saved, even if there is too much to show

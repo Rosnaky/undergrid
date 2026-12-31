@@ -11,7 +11,7 @@ COLUMN, ROW, NULL = "\x1f", "\x1e", "\x1d"
 MAX_FILE = 1024 * 1024
 MAX_ROWS = 1000
 FOREIGN_KEYS = re.compile(
-    r"(?:\s|--[^\n]*\n|/\*.*?\*/)*PRAGMA\s+(?:\w+\.)?foreign_keys\b(.*)", re.I | re.S
+    r"(?:\s|--[^\n]*\n|/\*.*?\*/)*+PRAGMA\s+(?:\w+\.)?foreign_keys\b(.*)", re.I | re.S
 )
 
 
