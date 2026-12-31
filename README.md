@@ -59,6 +59,11 @@ The PC does not have to be a node, but it has to be on the same tailnet. Enter t
 
 Windows warns about the program the first time, since it is not signed. On Linux, "Browse..." needs a desktop with file dialogs, like GNOME or KDE. You can always type the path.
 
+On WSL, resizing the window can close the program with `Broken pipe`. Start it without Wayland instead
+```
+env -u WAYLAND_DISPLAY cargo run --release -p ui
+```
+
 ### Adding a machine
 From a fresh Ubuntu, Debian or WSL to a node of your cluster. On WSL, first put `systemd=true` under `[boot]` in `/etc/wsl.conf` and run `wsl --shutdown` in Windows.
 
