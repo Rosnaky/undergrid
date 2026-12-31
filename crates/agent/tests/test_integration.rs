@@ -2621,6 +2621,42 @@ async fn a_slow_disk_does_not_cost_the_leader() {
 }
 
 #[tokio::test]
+async fn a_leader_with_a_broken_disk_is_replaced() {
+    let (a, b, c, pool) = start_3_node_cluster().await;
+    let nodes = [&a, &b, &c];
+    let states = nodes.map(|n| &n.state);
+    run_raft_ticks(&states, &pool, Duration::from_secs(3)).await;
+    let old = get_leader_id(&states).await.unwrap();
+    let broken = nodes.into_iter().find(|n| n.node_id == old).unwrap();
+    let dir = temp_dir();
+    // Nothing can be written there
+    std::fs::create_dir_all(dir.join(format!("raft-{}.partial", broken.port))).unwrap();
+    {
+        let mut s = broken.state.write().await;
+        let (term, jobs) = (s.raft.term, s.raft.data_version);
+        let peers = s.raft.peers.clone();
+        s.load(&dir).unwrap();
+        (s.raft.term, s.raft.data_version, s.raft.peers) = (term, jobs, peers);
+        s.unsaved_since = Some(tokio::time::Instant::now() - Duration::from_secs(31));
+    }
+
+    // A higher term would push out the next leader
+    let term = get_term(&broken.state).await;
+    run_raft_ticks(&[&broken.state], &pool, Duration::from_secs(2)).await;
+    assert_eq!(count_leaders(&states).await, 0);
+    assert_eq!(get_term(&broken.state).await, term);
+
+    run_raft_ticks(&states, &pool, Duration::from_secs(4)).await;
+    assert_eq!(count_leaders(&states).await, 1);
+    assert_ne!(get_leader_id(&states).await, Some(old));
+
+    std::fs::remove_dir_all(dir).unwrap();
+    for node in [a, b, c] {
+        shutdown_node(node);
+    }
+}
+
+#[tokio::test]
 async fn votes_are_remembered_after_a_restart() {
     let dir = temp_dir();
     let new_state = || {
@@ -2837,6 +2873,10 @@ services:
         let start = web_start();
         start.starts_with("true") && start != first_start
     };
+    // Also while the disk is full
+    let blocked = dir.join(format!("jobs-{}.partial", node.port));
+    std::fs::create_dir(&blocked).unwrap();
+    node.state.write().await.jobs_changed();
     std::process::Command::new("docker")
         .args(["kill", web_container().trim()])
         .output()
@@ -2846,6 +2886,11 @@ services:
         sleep(Duration::from_millis(500)).await;
     }
     assert!(restarted(), "Killed service was not restarted");
+    {
+        let s = node.state.read().await;
+        assert!(s.saved_version() < s.raft.data_version);
+    }
+    std::fs::remove_dir(&blocked).unwrap();
 
     let change = ChangeAppRequest {
         app_id: "test".to_string(),

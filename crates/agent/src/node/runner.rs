@@ -31,7 +31,8 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
     if matches!(role, Role::Follower) || matches!(role, Role::Candidate) {
         let election_msgs = {
             let mut s = state.write().await;
-            if !s.raft.should_start_election() {
+            // Its growing term would push out the leader
+            if s.is_disk_broken() || !s.raft.should_start_election() {
                 return;
             }
             tracing::info!(term = s.raft.term, "Starting election");
@@ -97,6 +98,12 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
             // Step down before removing peers
             if s.raft.step_down_without_quorum(now, QUORUM_TIMEOUT_MS) {
                 tracing::warn!("Lost contact with the majority, stepping down");
+                return;
+            }
+            // The others can only replace it if they are a majority
+            if s.is_disk_broken() && s.raft.peers.len() >= 2 {
+                tracing::error!("Could not save state for a while, stepping down");
+                s.raft.step_down();
                 return;
             }
             s.raft.handle_offline_timeout(now, OFFLINE_TIMEOUT_MS)

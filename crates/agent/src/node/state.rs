@@ -18,8 +18,8 @@ use tokio::{
 };
 
 use crate::{
-    config::DEFAULT_COPY_SPACE_GB, node::storage::Storage, orchestrator::Orchestrator,
-    system::SystemSnapshot,
+    config::DEFAULT_COPY_SPACE_GB, defines::DISK_TIMEOUT, node::storage::Storage,
+    orchestrator::Orchestrator, system::SystemSnapshot,
 };
 
 /// Copies of apps on each node, only up to date on the leader
@@ -54,6 +54,7 @@ pub struct NodeState {
     storage: Option<Arc<Mutex<Storage>>>,
     saved_term: u64,
     saved_version: DataVersion,
+    pub unsaved_since: Option<Instant>, // since when nothing could be saved
     data_dir: PathBuf,
 }
 
@@ -69,6 +70,7 @@ pub async fn save(state: &RwLock<NodeState>) -> io::Result<()> {
     let (snapshot, term, version) = {
         let mut s = state.write().await;
         s.complete_jobs();
+        s.unsaved_since.get_or_insert_with(Instant::now);
         let snapshot = storage.snapshot(&s.raft, || s.jobs_request());
         (snapshot, s.raft.term, s.raft.data_version)
     };
@@ -76,6 +78,7 @@ pub async fn save(state: &RwLock<NodeState>) -> io::Result<()> {
         .await
         .map_err(io::Error::other)??;
     let mut s = state.write().await;
+    s.unsaved_since = None;
     s.saved_term = s.saved_term.max(term);
     s.saved_version = s.saved_version.max(version);
     Ok(())
@@ -114,6 +117,7 @@ impl NodeState {
             storage: None,
             saved_term: 0,
             saved_version: DataVersion::default(),
+            unsaved_since: None,
             data_dir: std::env::temp_dir(),
         }
     }
@@ -267,6 +271,11 @@ impl NodeState {
             }
         }
         self.orchestrator.apps = apps;
+    }
+
+    pub fn is_disk_broken(&self) -> bool {
+        self.unsaved_since
+            .is_some_and(|since| since.elapsed() > DISK_TIMEOUT)
     }
 
     pub fn is_term_saved(&self) -> bool {

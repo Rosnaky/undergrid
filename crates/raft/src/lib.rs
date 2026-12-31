@@ -372,9 +372,13 @@ impl RaftNode {
         if reachable + 1 >= self.quorum() {
             return false;
         }
+        self.step_down();
+        true
+    }
+
+    pub fn step_down(&mut self) {
         self.step_down_to_follower(self.term);
         self.leader_id = None;
-        true
     }
 
     pub fn quorum(&self) -> usize {

@@ -211,6 +211,7 @@ pub async fn logs(root: &Path, port: u16, id: &str, service: &str) -> Result<Str
 /// Keep the apps of this node running
 pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
     let mut last_version = None;
+    let mut saved: BTreeMap<String, App> = BTreeMap::new();
     let mut last_check = Instant::now();
     let mut busy: HashSet<String> = HashSet::new();
     let mut retries: HashMap<String, Retry> = HashMap::new();
@@ -281,21 +282,20 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             );
         }
 
-        let (root, port, wanted) = {
+        let (root, port, wanted, is_saved) = {
             let s = state.read().await;
             let ready = s.synced
                 || matches!(s.raft.role, Role::Leader)
                 || s.uptime_secs() > SYNC_TIMEOUT_SECS;
             let version = Some(s.raft.data_version);
-            // Otherwise a crash could bring back an app whose data is already deleted
             let is_saved = s.saved_version() >= s.raft.data_version;
-            if !ready
-                || !is_saved
-                || (version == last_version && last_check.elapsed() < CHECK_INTERVAL)
-            {
+            let is_new = is_saved && version != last_version;
+            if !ready || (!is_new && last_check.elapsed() < CHECK_INTERVAL) {
                 continue;
             }
-            last_version = version;
+            if is_saved {
+                last_version = version;
+            }
             last_check = Instant::now();
             let wanted: BTreeMap<String, App> = s
                 .orchestrator
@@ -304,13 +304,20 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 .filter(|app| app.node_id == s.raft.node_id)
                 .map(|app| (app.id.clone(), app.clone()))
                 .collect();
-            (s.apps_dir(), s.port, wanted)
+            (s.apps_dir(), s.port, wanted, is_saved)
         };
+        if is_saved {
+            saved = wanted.clone();
+        }
 
         let mut ids: HashSet<String> = local_apps(&root).into_iter().collect();
         ids.extend(wanted.keys().cloned());
         for id in ids {
             let app = wanted.get(&id).cloned();
+            // Otherwise a crash could bring back an app whose data is already deleted
+            if !is_saved && (app.is_none() || app.as_ref() != saved.get(&id)) {
+                continue;
+            }
             let deployment = app.as_ref().map(deployment).unwrap_or_default();
             let waiting = retries
                 .get(&id)
