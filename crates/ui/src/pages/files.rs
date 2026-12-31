@@ -6,7 +6,7 @@ use eframe::egui;
 use crate::{
     pages::{
         app::{load, volumes},
-        from_editor, gigabytes, path_input, pick_folder, to_editor,
+        from_editor, gigabytes, new_number, path_input, pick_folder, to_editor,
     },
     remote::{help, rows},
     state::State,
@@ -31,6 +31,7 @@ struct Entry {
 }
 
 struct OpenFile {
+    number: u64,
     path: String,
     /// What is in the volume
     data: String,
@@ -172,6 +173,7 @@ fn open(state: &mut State, path: String) {
             let data = String::from_utf8(output).map_err(|_| format!("{} is not text", path))?;
             let old = to_editor(&data);
             Ok(OpenFile {
+                number: new_number(),
                 path,
                 data,
                 text: old.clone(),
@@ -205,6 +207,7 @@ fn show_file(ui: &mut egui::Ui, state: &mut State) {
     ui.add_enabled(
         !is_loading,
         egui::TextEdit::multiline(&mut file.text)
+            .id_salt(file.number)
             .font(egui::TextStyle::Monospace)
             .desired_width(f32::INFINITY),
     );

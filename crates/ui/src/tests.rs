@@ -175,6 +175,26 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
     rows.deleted.insert(0);
     remote.save(table, &rows).await.unwrap();
 
+    // SQLite does not turn values into the type of these keys
+    if blob == "BLOB" {
+        for kind in ["", "BLOB"] {
+            let sql = format!(
+                "DROP TABLE IF EXISTS odd; CREATE TABLE odd (id {kind} PRIMARY KEY, a TEXT); \
+                 INSERT INTO odd VALUES (1, 'x'), (2, 'y');"
+            );
+            remote.sql(&sql, true).await.unwrap();
+            let odd = Table {
+                schema: String::new(),
+                name: "odd".to_string(),
+            };
+            let mut rows = remote.load(&odd).await;
+            rows.edits.insert((0, 1), some("new"));
+            rows.deleted.insert(1);
+            remote.save(&odd, &rows).await.unwrap();
+            assert_eq!(remote.load(&odd).await.rows, [["1", "new"].map(some)]);
+        }
+    }
+
     // Saved, even if there is too much to show
     let sql = "WITH RECURSIVE long(n, a) AS (SELECT 1, CAST('zzzz' AS TEXT) \
                UNION ALL SELECT n + 1, a || a FROM long WHERE n < 21) \

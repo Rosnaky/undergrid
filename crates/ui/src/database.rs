@@ -306,7 +306,14 @@ impl Database {
         let mut parts = vec![];
         for (i, column) in rows.columns.iter().enumerate() {
             if column.is_key {
-                parts.push(format!("{} = {}", name(&column.name), value(&old[i])));
+                // SQLite would not compare numbers with text here
+                let kind = column.kind.to_uppercase();
+                let key = if ["", "BLOB", "ANY"].contains(&kind.as_str()) {
+                    self.text(&column.name)
+                } else {
+                    name(&column.name)
+                };
+                parts.push(format!("{} = {}", key, value(&old[i])));
             } else if columns.contains(&i) {
                 let now = if is_cut(&old[i]) {
                     self.shown(&column.name)

@@ -516,6 +516,31 @@ mod tests {
     }
 
     #[test]
+    fn undo_stays_in_one_app() {
+        let mut window = window("http://127.0.0.1:1");
+        for value in ["one", "two"] {
+            let mut page = AppPage::new("pineventory".to_string());
+            page.open_env(&format!("TOKEN={value}"));
+            window.state_mut().app = Some(page);
+            window.run_steps(3);
+            window.get_by_label("Show").click();
+            window.run_steps(3);
+            let input = window.get_all_by_value(value).next().unwrap();
+            input.focus();
+            input.type_text("X");
+            window.run_steps(3);
+            let text = window.state().app.as_ref().unwrap().settings.text();
+            assert!(text.contains('X'));
+        }
+        for _ in 0..3 {
+            window.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+            window.run_steps(3);
+        }
+        let text = window.state().app.as_ref().unwrap().settings.text();
+        assert_eq!(text, "TOKEN=two");
+    }
+
+    #[test]
     fn settings_wait_for_an_answer() {
         let mut window = window("http://127.0.0.1:1");
         let mut page = AppPage::new("pineventory".to_string());

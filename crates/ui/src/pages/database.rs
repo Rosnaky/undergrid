@@ -4,7 +4,10 @@ use eframe::egui::{self, RichText};
 
 use crate::{
     database::{Database, PAGE, Rows, Table, find, is_cut},
-    pages::app::{load, running_services, volumes},
+    pages::{
+        app::{load, running_services, volumes},
+        from_editor, new_number, to_editor,
+    },
     state::{BAD, GOOD, State, WAITING},
 };
 
@@ -26,9 +29,11 @@ pub struct DatabaseTab {
 }
 
 struct Editing {
+    number: u64,
     /// Also counts the new rows
     row: usize,
     column: usize,
+    old: String,
     text: String,
     is_null: bool,
     can_edit: bool,
@@ -311,13 +316,15 @@ fn show_grid(ui: &mut egui::Ui, rows: &mut Rows, is_editable: bool, editing: &mu
             }
             let label = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
             if label.clicked() && !is_deleted {
-                let value = new.or(old).cloned().flatten();
+                let value = new.or(old).cloned().flatten().unwrap_or_default();
                 let is_null = new.or(old).is_some_and(Option::is_none);
                 let can_edit = can_edit && column.is_editable && !old.is_some_and(is_cut);
                 *editing = Some(Editing {
+                    number: new_number(),
                     row: i,
                     column: j,
-                    text: value.unwrap_or_default(),
+                    text: to_editor(&value),
+                    old: value,
                     is_null,
                     can_edit,
                 });
@@ -358,6 +365,7 @@ fn show_editor(ui: &mut egui::Ui, rows: &mut Rows, editing: &mut Option<Editing>
                 };
                 ui.add(
                     input
+                        .id_salt(edit.number)
                         .font(egui::TextStyle::Monospace)
                         .desired_width(f32::INFINITY),
                 );
@@ -373,7 +381,7 @@ fn show_editor(ui: &mut egui::Ui, rows: &mut Rows, editing: &mut Option<Editing>
         });
     });
     if is_done {
-        let value = (!edit.is_null).then(|| edit.text.clone());
+        let value = (!edit.is_null).then(|| from_editor(&edit.text, &edit.old));
         let old_count = rows.rows.len();
         if let Some(new) = edit.row.checked_sub(old_count) {
             if let Some(row) = rows.added.get_mut(new) {
@@ -465,5 +473,50 @@ fn show_sql(ui: &mut egui::Ui, state: &mut State, database: Database) {
             move |mut client, app| async move { database.run(&mut client, &app, sql, writable).await },
             |page, output| page.database.output = output,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::Column;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn windows_line_ends_of_a_value_are_kept() {
+        let column = |name: &str, is_key: bool| Column {
+            name: name.to_string(),
+            kind: "TEXT".to_string(),
+            is_key,
+            is_editable: true,
+        };
+        let rows = Rows {
+            columns: vec![column("id", true), column("note", false)],
+            rows: vec![vec![
+                Some("1".to_string()),
+                Some("one\r\ntwo\r\n".to_string()),
+            ]],
+            ..Default::default()
+        };
+        let show = |ui: &mut egui::Ui, (rows, editing): &mut (Rows, Option<Editing>)| {
+            egui::Grid::new("rows").show(ui, |ui| show_grid(ui, rows, true, editing));
+            show_editor(ui, rows, editing);
+        };
+        let mut window = Harness::new_ui_state(show, (rows, None));
+        for text in ["", "X"] {
+            window.get_by_label("one...").click();
+            window.run_steps(3);
+            let input = window.get_by_value("one\ntwo\n");
+            input.focus();
+            input.type_text(text);
+            window.run_steps(3);
+            window.get_by_label("Change").click();
+            window.run_steps(3);
+            assert!(window.state().1.is_none());
+            assert_eq!(changes(&window.state().0), text.len());
+        }
+        let value = window.state().0.edits[&(0, 1)].clone().unwrap();
+        assert!(value.contains('X') && value.matches("\r\n").count() == 2);
+        assert!(!value.replace("\r\n", "").contains(['\r', '\n']));
     }
 }

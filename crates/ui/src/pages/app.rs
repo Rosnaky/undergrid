@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use cli::{Error, apps, message};
 use eframe::egui;
@@ -12,6 +9,7 @@ use crate::{
         commands::{self, CommandsTab},
         database::{self, DatabaseTab},
         files::{self, FilesTab},
+        new_number,
         settings::{self, SettingsTab},
     },
     state::{BAD, State},
@@ -32,7 +30,7 @@ enum Tab {
 pub struct AppPage {
     pub id: String,
     /// Tells this page from an earlier one of the same app
-    opened: Arc<()>,
+    number: u64,
     tab: Tab,
     pub error: Option<String>,
     pub is_loading: bool,
@@ -53,7 +51,7 @@ impl AppPage {
     pub fn new(id: String) -> Self {
         Self {
             id,
-            opened: Arc::new(()),
+            number: new_number(),
             tab: Tab::Logs,
             error: None,
             is_loading: false,
@@ -108,13 +106,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
         ui.colored_label(BAD, e);
     }
     ui.separator();
-    match page.tab {
+    let tab = page.tab;
+    ui.push_id(page.number, |ui| match tab {
         Tab::Logs => show_logs(ui, state),
         Tab::Settings => settings::show(ui, state),
         Tab::Database => database::show(ui, state),
         Tab::Files => files::show(ui, state),
         Tab::Commands => commands::show(ui, state),
-    }
+    });
     if is_closed {
         state.leave_app(Box::new(|_| {}));
     }
@@ -182,15 +181,14 @@ pub fn load<T: Send + 'static, F>(
     };
     page.is_loading = true;
     page.error = None;
-    let (id, opened) = (page.id.clone(), page.opened.clone());
+    let (id, number) = (page.id.clone(), page.number);
     state.net.spawn(async move {
         let result = match target.connect().await {
             Ok(client) => work(client, id).await,
             Err(e) => Err(e),
         };
         move |state: &mut State| {
-            let page = state.app.as_mut();
-            let Some(page) = page.filter(|p| Arc::ptr_eq(&p.opened, &opened)) else {
+            let Some(page) = state.app.as_mut().filter(|p| p.number == number) else {
                 return;
             };
             page.is_loading = false;

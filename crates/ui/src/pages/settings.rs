@@ -6,7 +6,7 @@ use eframe::egui;
 use crate::{
     pages::{
         app::{load, retry},
-        from_editor, path_input, pick_folder, to_editor,
+        from_editor, new_number, path_input, pick_folder, to_editor,
     },
     state::State,
 };
@@ -20,6 +20,7 @@ pub struct SettingsTab {
     /// What was edited, None if it is not text
     texts: Vec<Option<String>>,
     deployment: String,
+    number: u64,
     selected: usize,
     /// Lines of .env with a visible value
     shown: HashSet<usize>,
@@ -38,6 +39,7 @@ impl SettingsTab {
             selected: env.or(first).unwrap_or_default(),
             files: Some(files),
             deployment,
+            number: new_number(),
             ..Default::default()
         }
     }
@@ -53,6 +55,11 @@ impl SettingsTab {
         self.texts[self.selected] = Some(text.to_string());
     }
 
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        self.texts[self.selected].as_deref().unwrap()
+    }
+
     fn edited(&self) -> Vec<BundledFile> {
         let files = self.files.iter().flatten().zip(&self.texts);
         files
@@ -60,9 +67,7 @@ impl SettingsTab {
                 let mut file = file.clone();
                 if let Some(text) = text {
                     let old = String::from_utf8_lossy(&file.data);
-                    if *text != to_editor(&old) {
-                        file.data = from_editor(text, &old).into_bytes();
-                    }
+                    file.data = from_editor(text, &old).into_bytes();
                 }
                 file
             })
@@ -164,11 +169,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
         match tab.texts.get_mut(tab.selected).and_then(Option::as_mut) {
             None => drop(ui.weak("This file is not text")),
             Some(text) if is_env && !as_text => {
-                show_env(ui, text, &mut tab.shown, &mut tab.new_name);
+                show_env(ui, tab.number, text, &mut tab.shown, &mut tab.new_name);
             }
             Some(text) => {
                 ui.add(
                     egui::TextEdit::multiline(text)
+                        .id_salt((tab.number, tab.selected))
                         .font(egui::TextStyle::Monospace)
                         .desired_width(f32::INFINITY),
                 );
@@ -219,6 +225,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
 
 fn show_env(
     ui: &mut egui::Ui,
+    number: u64,
     text: &mut String,
     shown: &mut HashSet<usize>,
     new_name: &mut String,
@@ -230,6 +237,7 @@ fn show_env(
             let mut value = value.to_string();
             let is_shown = shown.contains(&i);
             let input = egui::TextEdit::singleline(&mut value)
+                .id_salt((number, i, name))
                 .password(!is_shown)
                 .font(egui::TextStyle::Monospace)
                 .min_size(egui::vec2(420.0, 0.0));
