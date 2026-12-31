@@ -193,6 +193,11 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
             remote.save(&odd, &rows).await.unwrap();
             assert_eq!(remote.load(&odd).await.rows, [["1", "new"].map(some)]);
         }
+        // The app writes between reading and writing
+        let sql = "SELECT count(*) FROM ticks; \
+                   WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000000) \
+                   SELECT count(*) FROM n; DROP TABLE odd;";
+        remote.sql(sql, true).await.unwrap();
     }
 
     // Saved, even if there is too much to show
@@ -201,8 +206,13 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
                INSERT INTO no_key SELECT a FROM long WHERE n > 18; SELECT a FROM no_key;";
     let shown = remote.sql(sql, true).await;
     assert!(shown.unwrap().ends_with("(there was more output)"));
+    // More rows than SQLite shows
+    let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) \
+               INSERT INTO no_key SELECT CAST(i AS TEXT) FROM n RETURNING a;";
+    remote.sql(sql, true).await.unwrap();
+
     let count = remote.sql("SELECT count(*) + 100 FROM no_key", false).await;
-    assert!(count.unwrap().contains("104"));
+    assert!(count.unwrap().contains("1604"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -307,7 +317,7 @@ async fn check(mut client: Client, token: Token) {
 
     // Files keep their owner and permissions
     let script = "mkdir /data/a; printf old > /data/a/file; chown 70:80 /data/a/file; \
-                  chmod 640 /data/a/file; ln -s /etc/passwd /data/a/link";
+                  chmod 640 /data/a/file; ln -s /etc/passwd /data/a/link; ln -s loop /data/a/loop";
     shell(&mut client, script).await;
     let mut file = async |args: &[&str], input: &[u8]| {
         let result = help(&mut client, "test", "data", args, input.to_vec()).await;
@@ -330,7 +340,7 @@ async fn check(mut client: Client, token: Token) {
         "stat -c '%u %g %a' /data/a/file; ls -A /data/a",
     )
     .await;
-    assert_eq!(result.stdout, b"70 80 640\nfile\nlink\n");
+    assert_eq!(result.stdout, b"70 80 640\nfile\nlink\nloop\n");
 
     // Settings
     let (mut files, deployment) = apps::get_files(&mut client, &token, "test").await.unwrap();

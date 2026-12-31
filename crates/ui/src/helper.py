@@ -29,7 +29,9 @@ def list_files(path):
     rows = []
     for entry in os.scandir(inside(path)):
         info = entry.stat(follow_symlinks=False)
-        kind = "dir" if entry.is_dir() else "file" if entry.is_file() else "other"
+        # Unlike those of entry, these accept links that lead nowhere or to themselves
+        is_dir, is_file = os.path.isdir(entry.path), os.path.isfile(entry.path)
+        kind = "dir" if is_dir else "file" if is_file else "other"
         rows.append((kind, info.st_size, entry.name))
     send(sorted(rows, key=lambda r: (r[0] != "dir", r[2])))
 
@@ -119,8 +121,9 @@ def save(path):
 
 def run_sql(path, writable):
     db = connect(path, writable == "yes")
-    # Later errors undo everything
-    db.execute("BEGIN")
+    # Later errors undo everything. SQL that reads first could not write
+    # anymore if the app wrote meanwhile, so this waits for its turn at once
+    db.execute("BEGIN IMMEDIATE" if writable == "yes" else "BEGIN")
     statement = ""
     for part in (sys.stdin.read() + "\n").split(";"):
         statement += part + ";"
@@ -130,9 +133,12 @@ def run_sql(path, writable):
         if not text:
             continue
         cursor = db.execute(text)
-        if cursor.description:
+        columns = cursor.description
+        if columns:
             rows = cursor.fetchmany(MAX_ROWS + 1)
-            print(" | ".join(column[0] for column in cursor.description))
+            # Rows that were not read would block the commit
+            cursor.close()
+            print(" | ".join(column[0] for column in columns))
             for row in rows[:MAX_ROWS]:
                 print(" | ".join("NULL" if v is None else str(v) for v in row))
             more = "more than " if len(rows) > MAX_ROWS else ""
