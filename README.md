@@ -52,6 +52,18 @@ There are releases for Linux on x86-64 (Intel and AMD) and ARM64, like a Raspber
 
 To install your own changes, run `./install.sh` in the repository again. It keeps the options of the last install. Nodes from before this command existed also need that once.
 
+### Window instead of commands
+`undergrid-ui` can do everything the `undergrid` command does. Get it for Windows or Linux from the [latest release](https://github.com/Rosnaky/undergrid/releases/latest), or start it from the repository with `cargo run --release -p ui`.
+
+The PC does not have to be a node, but it has to be on the same tailnet. Enter the Tailscale address of any node, and the token from `~/.undergrid/token` on that node. The token is saved in the same place on this PC, so only do this on a PC you trust.
+
+Windows warns about the program the first time, since it is not signed. On Linux, "Browse..." needs a desktop with file dialogs, like GNOME or KDE. You can always type the path.
+
+On WSL, resizing the window can close the program with `Broken pipe`. Start it without Wayland instead
+```
+env -u WAYLAND_DISPLAY cargo run --release -p ui
+```
+
 ### Adding a machine
 From a fresh Ubuntu, Debian or WSL to a node of your cluster. On WSL, first put `systemd=true` under `[boot]` in `/etc/wsl.conf` and run `wsl --shutdown` in Windows.
 
@@ -295,3 +307,4 @@ cargo test --workspace
 | `raft` | Raft consensus algorithm |
 | `runtime` | Job execution |
 | `scheduler` | Dominant resource fairness scheduler |
+| `ui` | Window for the same things as `cli`, with egui |

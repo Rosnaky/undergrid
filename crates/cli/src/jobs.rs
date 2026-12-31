@@ -1,8 +1,8 @@
-// crates/cli/src/job.rs
-
 use mesh::undergrid::*;
 use serde::Deserialize;
 use std::collections::HashMap;
+
+use crate::{Client, Error, message};
 
 #[derive(Deserialize)]
 pub struct JobFile {
@@ -54,4 +54,23 @@ impl TaskDef {
             })),
         }
     }
+}
+
+/// Submit a job file
+pub async fn submit(client: &mut Client, file: &str) -> Result<String, Error> {
+    let contents =
+        std::fs::read_to_string(file).map_err(|e| format!("Failed to read '{}': {}", file, e))?;
+    let job_file: JobFile =
+        toml::from_str(&contents).map_err(|e| format!("Invalid TOML: {}", e))?;
+    let tasks = job_file.tasks.iter();
+    let request = SubmitJobRequest {
+        job_id: job_file.job.id.clone(),
+        tasks: tasks.map(|(id, def)| def.to_proto(id)).collect(),
+    };
+    let response = client.submit_job(request).await.map_err(message)?;
+    let response = response.into_inner();
+    if !response.accepted {
+        return Err(format!("Job rejected: {}", response.error).into());
+    }
+    Ok(format!("Job '{}' submitted successfully", job_file.job.id))
 }

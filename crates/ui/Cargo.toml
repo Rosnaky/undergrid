@@ -1,0 +1,19 @@
+[package]
+name = "ui"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "undergrid-ui"
+path = "src/main.rs"
+
+[dependencies]
+cli = { version = "0.1.0", path = "../cli" }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+mesh = { version = "0.1.0", path = "../mesh" }
+rfd = "0.16"
+tokio = { version = "1.51.1", features = ["full"] }
+tonic = "0.14.5"
+
+[dev-dependencies]
+egui_kittest = "0.38.1"

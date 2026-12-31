@@ -178,10 +178,61 @@ jobs:
           path: undergrid-${{ matrix.name }}.tar.gz
           if-no-files-found: error
 
+  ui:
+    name: UI (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    needs: [check, test]
+    strategy:
+      matrix:
+        include:
+          # Built on an old version so that it runs on newer ones
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            file: undergrid-ui-linux-x86_64.tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            file: undergrid-ui-windows-x86_64.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Protoc
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            choco install protoc -y
+          else
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+          fi
+
+      - name: Test
+        run: cargo test --locked -p ui -p cli
+
+      - name: Build
+        run: |
+          cargo build --release --locked -p ui
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/undergrid-ui.exe ${{ matrix.file }}
+          else
+            tar -czf ${{ matrix.file }} -C target/release undergrid-ui
+          fi
+
+      - name: Upload UI
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+
   release:
     name: Release
     runs-on: ubuntu-latest
-    needs: [build, binaries]
+    needs: [build, binaries, ui]
     if: github.event_name == 'push'
     permissions:
       contents: write
@@ -193,7 +244,7 @@ jobs:
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: undergrid-*.tar.gz
+          pattern: undergrid-*.*
           merge-multiple: true
 
       - name: Publish the binaries for 'undergrid node update'
@@ -206,4 +257,4 @@ jobs:
           if [ -n "$last" ] && ! git merge-base --is-ancestor "${last#build-}" HEAD; then
             latest=false
           fi
-          gh release create "build-$(git rev-parse --short=12 HEAD)" undergrid-*.tar.gz --target "$GITHUB_SHA" --notes "" --latest="$latest"
+          gh release create "build-$(git rev-parse --short=12 HEAD)" undergrid-*.* --target "$GITHUB_SHA" --notes "" --latest="$latest"
