@@ -4159,7 +4159,7 @@ async fn nodes_without_a_reachable_address_do_not_join() {
     let mut peer = make_peer("A", a.port);
     peer.ip_address = "100.64.0.1".to_string();
     c.raft.add_peer(peer);
-    c.save().unwrap();
+    save(&RwLock::new(c)).await.unwrap();
     let refused = start("127.0.0.1").err().unwrap().to_string();
     assert!(start("100.64.0.3").is_ok());
 
