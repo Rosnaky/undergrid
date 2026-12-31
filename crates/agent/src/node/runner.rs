@@ -100,8 +100,7 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
                 tracing::warn!("Lost contact with the majority, stepping down");
                 return;
             }
-            // The others can only replace it if they are a majority
-            if s.is_disk_broken() && s.raft.peers.len() >= 2 {
+            if s.is_disk_broken() && s.raft.is_replaceable(now, QUORUM_TIMEOUT_MS) {
                 tracing::error!("Could not save state for a while, stepping down");
                 s.raft.step_down();
                 return;

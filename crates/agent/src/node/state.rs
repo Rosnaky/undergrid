@@ -54,6 +54,7 @@ pub struct NodeState {
     storage: Option<Arc<Mutex<Storage>>>,
     saved_term: u64,
     saved_version: DataVersion,
+    pub saved_apps: Vec<App>,
     pub unsaved_since: Option<Instant>, // since when nothing could be saved
     data_dir: PathBuf,
 }
@@ -74,13 +75,17 @@ pub async fn save(state: &RwLock<NodeState>) -> io::Result<()> {
         let snapshot = storage.snapshot(&s.raft, || s.jobs_request());
         (snapshot, s.raft.term, s.raft.data_version)
     };
+    let apps = snapshot.jobs.as_ref().map(|j| j.apps.clone());
     tokio::task::spawn_blocking(move || storage.save(snapshot))
         .await
         .map_err(io::Error::other)??;
     let mut s = state.write().await;
     s.unsaved_since = None;
     s.saved_term = s.saved_term.max(term);
-    s.saved_version = s.saved_version.max(version);
+    if version > s.saved_version {
+        s.saved_version = version;
+        s.saved_apps = apps.unwrap_or_default();
+    }
     Ok(())
 }
 
@@ -117,6 +122,7 @@ impl NodeState {
             storage: None,
             saved_term: 0,
             saved_version: DataVersion::default(),
+            saved_apps: Vec::new(),
             unsaved_since: None,
             data_dir: std::env::temp_dir(),
         }
@@ -150,6 +156,7 @@ impl NodeState {
                 .map(Job::try_from)
                 .collect::<Result<_, _>>()
                 .map_err(io::Error::other)?;
+            self.saved_apps = request.apps.clone();
             self.orchestrator.restore(jobs, request.apps);
         }
         self.storage = Some(Arc::new(Mutex::new(storage)));

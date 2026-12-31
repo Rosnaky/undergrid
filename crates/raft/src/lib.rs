@@ -361,15 +361,22 @@ impl RaftNode {
         };
     }
 
-    /// Returns true if the leader lost the majority and stepped down
-    pub fn step_down_without_quorum(&mut self, now: Instant, timeout_ms: u64) -> bool {
+    fn reachable_peers(&self, now: Instant, timeout_ms: u64) -> usize {
         let timeout = Duration::from_millis(timeout_ms);
-        let reachable = self
-            .peers
+        self.peers
             .iter()
             .filter(|peer| now.duration_since(peer.last_seen) < timeout)
-            .count();
-        if reachable + 1 >= self.quorum() {
+            .count()
+    }
+
+    /// Whether the other nodes can elect a leader without this one
+    pub fn is_replaceable(&self, now: Instant, timeout_ms: u64) -> bool {
+        self.reachable_peers(now, timeout_ms) >= self.quorum()
+    }
+
+    /// Returns true if the leader lost the majority and stepped down
+    pub fn step_down_without_quorum(&mut self, now: Instant, timeout_ms: u64) -> bool {
+        if self.reachable_peers(now, timeout_ms) + 1 >= self.quorum() {
             return false;
         }
         self.step_down();

@@ -211,7 +211,6 @@ pub async fn logs(root: &Path, port: u16, id: &str, service: &str) -> Result<Str
 /// Keep the apps of this node running
 pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
     let mut last_version = None;
-    let mut saved: BTreeMap<String, App> = BTreeMap::new();
     let mut last_check = Instant::now();
     let mut busy: HashSet<String> = HashSet::new();
     let mut retries: HashMap<String, Retry> = HashMap::new();
@@ -282,7 +281,7 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             );
         }
 
-        let (root, port, wanted, is_saved) = {
+        let (root, port, wanted, saved) = {
             let s = state.read().await;
             let ready = s.synced
                 || matches!(s.raft.role, Role::Leader)
@@ -304,18 +303,18 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 .filter(|app| app.node_id == s.raft.node_id)
                 .map(|app| (app.id.clone(), app.clone()))
                 .collect();
-            (s.apps_dir(), s.port, wanted, is_saved)
+            let saved = (!is_saved).then(|| s.saved_apps.clone());
+            (s.apps_dir(), s.port, wanted, saved)
         };
-        if is_saved {
-            saved = wanted.clone();
-        }
 
         let mut ids: HashSet<String> = local_apps(&root).into_iter().collect();
         ids.extend(wanted.keys().cloned());
         for id in ids {
             let app = wanted.get(&id).cloned();
             // Otherwise a crash could bring back an app whose data is already deleted
-            if !is_saved && (app.is_none() || app.as_ref() != saved.get(&id)) {
+            if let Some(saved) = &saved
+                && !app.as_ref().is_some_and(|a| saved.contains(a))
+            {
                 continue;
             }
             let deployment = app.as_ref().map(deployment).unwrap_or_default();

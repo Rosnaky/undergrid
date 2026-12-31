@@ -2687,6 +2687,26 @@ async fn votes_are_remembered_after_a_restart() {
     assert!(!vote(&mut after, "C"));
     assert!(vote(&mut after, "B"));
 
+    // Apps that are not saved must not be mistaken for saved ones
+    let app = |id: &str| mesh::undergrid::App {
+        id: id.to_string(),
+        ..Default::default()
+    };
+    let add = |s: &mut NodeState, id: &str| {
+        s.orchestrator.apps.insert(id.to_string(), app(id));
+        s.jobs_changed();
+    };
+    add(&mut *before.write().await, "saved");
+    save(&before).await.unwrap();
+    let restarted = RwLock::new(new_state());
+    restarted.write().await.load(&dir).unwrap();
+    std::fs::create_dir(dir.join("jobs-7070.partial")).unwrap();
+    for state in [&before, &restarted] {
+        add(&mut *state.write().await, "new");
+        assert!(save(state).await.is_err());
+        assert_eq!(state.read().await.saved_apps, [app("saved")]);
+    }
+
     // Starting without the saved state could lose jobs
     std::fs::write(dir.join("raft-7070.json"), "{\"term\":").unwrap();
     assert!(new_state().load(&dir).is_err());
