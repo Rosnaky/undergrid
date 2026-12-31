@@ -38,7 +38,7 @@ use crate::{
         client_pool::{Client, ClientPool},
         get_job_status, ping, remove_peer, report_task_result, submit_job,
     },
-    node::state::NodeState,
+    node::state::{NodeState, save},
     orchestrator::{
         Orchestrator, is_valid_app_id, orchestrator_error::OrchestratorError, task_key,
     },
@@ -131,15 +131,13 @@ impl NodeAgentService {
             if !matches!(s.raft.role, Role::Leader) {
                 return Err(Status::unavailable("Leader changed, try again"));
             }
-            let result = change(&mut s.orchestrator).map(|()| {
-                s.raft.bump_data_version();
-                s.raft.data_version
-            });
-            s.save().map_err(save_failed)?;
-            result
+            change(&mut s.orchestrator).map(|()| s.jobs_changed())
         };
         Ok(match changed {
-            Ok(version) => Ok(self.wait_until_committed(version).await),
+            Ok(version) => {
+                save(&self.state).await.map_err(save_failed)?;
+                Ok(self.wait_until_committed(version).await)
+            }
             Err(e) => Err(e),
         })
     }
@@ -152,7 +150,7 @@ fn checked_copy(request: Request<CopyInfo>) -> Result<CopyInfo, Status> {
         .ok_or_else(|| Status::invalid_argument("Invalid app ID"))
 }
 
-fn save_failed(e: std::io::Error) -> Status {
+pub(super) fn save_failed(e: std::io::Error) -> Status {
     tracing::error!("Could not save state: {}", e);
     Status::internal(format!("Could not save state: {}", e))
 }
@@ -255,7 +253,7 @@ impl NodeAgent for NodeAgentService {
             && s.orchestrator
                 .requeue_missing_tasks(&req.node_id, &req.running_tasks)
         {
-            s.raft.bump_data_version();
+            s.jobs_changed();
         }
         for report in req.apps {
             s.app_reports.insert(report.app_id.clone(), report);
@@ -280,15 +278,12 @@ impl NodeAgent for NodeAgentService {
             "Received request to vote"
         );
 
-        let mut state = self.state.write().await;
-        let resp: RaftMessage = state.raft.handle_vote_request(
+        let resp: RaftMessage = self.state.write().await.raft.handle_vote_request(
             req.candidate_id,
             req.term,
             req.data_version.map(Into::into).unwrap_or_default(),
         );
-        state.save().map_err(save_failed)?;
-
-        drop(state);
+        save(&self.state).await.map_err(save_failed)?;
 
         match resp {
             RaftMessage::VoteResponse { term, granted, .. } => {
@@ -314,12 +309,15 @@ impl NodeAgent for NodeAgentService {
         let resp: RaftMessage = state
             .raft
             .handle_append_entries_request(req.leader_id, req.term);
-        let data_version = state.raft.data_version;
+        let data_version = state.saved_version();
         if matches!(
             resp,
             RaftMessage::AppendEntriesResponse { success: true, .. }
         ) {
-            if req.data_version.is_some_and(|v| data_version >= v.into()) {
+            if req
+                .data_version
+                .is_some_and(|v| state.raft.data_version >= v.into())
+            {
                 state.synced = true;
             }
             if !req.members.is_empty() {
@@ -328,9 +326,12 @@ impl NodeAgent for NodeAgentService {
                     .set_members(req.members.into_iter().map(Into::into).collect());
             }
         }
-        state.save().map_err(save_failed)?;
-
+        let is_term_saved = state.is_term_saved();
         drop(state);
+        // The rest is saved by the orchestrator tick, a slow disk must not look like a dead node
+        if !is_term_saved {
+            save(&self.state).await.map_err(save_failed)?;
+        }
 
         match resp {
             RaftMessage::AppendEntriesResponse {
@@ -378,11 +379,13 @@ impl NodeAgent for NodeAgentService {
             state.raft.data_version = version;
         }
         state.synced |= from_leader && state.raft.data_version >= version;
-        state.save().map_err(save_failed)?;
+        drop(state);
+        save(&self.state).await.map_err(save_failed)?;
 
+        let state = self.state.read().await;
         Ok(Response::new(ReplicateJobsResponse {
             term: state.raft.term,
-            data_version: Some(state.raft.data_version.into()),
+            data_version: Some(state.saved_version().into()),
         }))
     }
 
@@ -462,11 +465,8 @@ impl NodeAgent for NodeAgentService {
             }
             (Some(peer), None) => {
                 let removed = peer.node_id.clone();
-                {
-                    let mut s = self.state.write().await;
-                    s.raft.remove_peer(&removed);
-                    s.save().map_err(save_failed)?;
-                }
+                self.state.write().await.raft.remove_peer(&removed);
+                save(&self.state).await.map_err(save_failed)?;
                 tracing::info!(node_id = %removed, "Node removed by the user");
                 // The other survivors count it as well
                 for other in peers.iter().filter(|p| p.node_id != removed) {
@@ -714,12 +714,10 @@ impl NodeAgent for NodeAgentService {
                     error: "Leader changed, submit again.".to_string(),
                 }));
             }
-            let result = state.orchestrator.submit_job(job_spec).map(|()| {
-                state.raft.bump_data_version();
-                state.raft.data_version
-            });
-            state.save().map_err(save_failed)?;
-            result
+            state
+                .orchestrator
+                .submit_job(job_spec)
+                .map(|()| state.jobs_changed())
         };
 
         let version = match submit_job_res {
@@ -732,6 +730,7 @@ impl NodeAgent for NodeAgentService {
             }
         };
 
+        save(&self.state).await.map_err(save_failed)?;
         if !self.wait_until_committed(version).await {
             return Ok(Response::new(SubmitJobResponse {
                 accepted: false,
@@ -789,7 +788,7 @@ impl NodeAgent for NodeAgentService {
             });
 
         state.orchestrator.complete_job(&job_id);
-        state.raft.bump_data_version();
+        state.jobs_changed();
 
         tracing::info!(
             success = success,
@@ -849,6 +848,7 @@ impl NodeAgent for NodeAgentService {
         if let Some(mut leader) = self.leader().await? {
             return leader.get_apps(request.into_inner()).await;
         }
+        let own_copies = self.list_own_copies().await;
         let s = self.state.read().await;
         let apps = s
             .orchestrator
@@ -877,7 +877,7 @@ impl NodeAgent for NodeAgentService {
         let errors = s.copies.nodes.values().flat_map(|n| n.errors.clone());
         Ok(Response::new(GetAppsResponse {
             apps,
-            copies: s.copy_sources(),
+            copies: s.copy_sources(own_copies),
             copy_errors: errors.collect(),
         }))
     }
@@ -1073,6 +1073,7 @@ impl NodeAgent for NodeAgentService {
         if let Some(mut leader) = self.leader().await? {
             return leader.forget_app(req).await;
         }
+        let own_copies = self.list_own_copies().await;
         let (is_live, sources) = {
             let s = self.state.read().await;
             if !s.knows_all_copies() {
@@ -1081,7 +1082,7 @@ impl NodeAgent for NodeAgentService {
             let app = s.orchestrator.apps.get(&req.app_id);
             (
                 app.is_some_and(|a| a.created_ms == req.created_ms),
-                s.copy_sources(),
+                s.copy_sources(own_copies),
             )
         };
         if is_live {

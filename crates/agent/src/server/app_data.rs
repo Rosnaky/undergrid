@@ -21,6 +21,7 @@ use crate::{
         deployment, needs_empty_check, needs_restore,
     },
     client::client_pool::Client,
+    node::state::save,
     server::node_agent::NodeAgentService,
 };
 
@@ -68,10 +69,11 @@ impl NodeAgentService {
     /// An app on this node that may never have started
     pub(super) async fn placed_app(&self, id: &str) -> Result<(App, AppData), Status> {
         let (app, data) = self.app_here(id).await?;
-        if needs_restore(&self.state.read().await.apps_dir(), &app) {
+        let dir = self.state.read().await.apps_dir();
+        if needs_restore(&dir, &app) {
             return Err(failed("The data of the app is still being brought back"));
         }
-        if needs_empty_check(&self.state.read().await.apps_dir(), &app) {
+        if needs_empty_check(&dir, &app) {
             return Err(failed("The app has not started yet, check its status"));
         }
         Ok((app, data))
@@ -155,7 +157,8 @@ impl NodeAgentService {
     pub(super) async fn move_app_away(&self, req: MoveAppRequest) -> Result<(), Status> {
         let _lock = self.lock_app(&req.app_id).await?;
         let (app, data) = self.app_here(&req.app_id).await?;
-        let is_restoring = needs_restore(&self.state.read().await.apps_dir(), &app);
+        let dir = self.state.read().await.apps_dir();
+        let is_restoring = needs_restore(&dir, &app);
         if !is_restoring {
             self.placed_app(&req.app_id).await?;
         }
@@ -326,7 +329,8 @@ impl NodeAgentService {
                 }) && is_healthy(status)
             });
             let is_own = self.find_app(&id).await.is_ok_and(|a| a.node_id == own_id);
-            if !is_safe || is_own {
+            // After a crash this node could start the app again without its data
+            if !is_safe || is_own || save(&self.state).await.is_err() {
                 continue;
             }
             tracing::info!(app = %id, "App is healthy on its new node, deleting the old volumes");

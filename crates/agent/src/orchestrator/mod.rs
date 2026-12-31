@@ -396,6 +396,13 @@ impl Orchestrator {
         }
     }
 
+    pub fn is_running_on(&self, job_id: &str, task_id: &str, node: &str) -> bool {
+        let task = (self.jobs.get(job_id)).and_then(|job| job.spec.tasks.get(task_id));
+        task.is_some_and(
+            |t| matches!(&t.state, TaskState::Running { node_id, .. } if node_id == node),
+        )
+    }
+
     /// Replace jobs and apps with the leader's copy
     pub fn restore(&mut self, jobs: Vec<Job>, apps: Vec<App>) {
         self.apps = apps.into_iter().map(|a| (a.id.clone(), a)).collect();

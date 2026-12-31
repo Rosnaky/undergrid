@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 use tokio::time::sleep;
 
 use agent::client::client_pool::ClientPool;
-use agent::node::state::NodeState;
+use agent::node::state::{NodeState, save};
 use agent::server::node_agent::NodeAgentService;
 use mesh::undergrid::node_agent_server::NodeAgentServer;
 
@@ -2555,6 +2555,72 @@ async fn jobs_survive_a_restart_of_all_nodes() {
 }
 
 #[tokio::test]
+async fn a_slow_disk_does_not_cost_the_leader() {
+    let ports = allocate_ports(2);
+    let dirs = [temp_dir(), temp_dir()];
+    let pool = ClientPool::new(test_token());
+    let a = start_node("A", ports[0]).await;
+    let b = start_node("B", ports[1]).await;
+    a.state.write().await.load(&dirs[0]).unwrap();
+    b.state.write().await.load(&dirs[1]).unwrap();
+    wire_peers(&[&a, &b]).await;
+    let states = [&a.state, &b.state];
+    run_raft_ticks(&states, &pool, Duration::from_secs(3)).await;
+    assert_eq!(count_leaders(&states).await, 1);
+    let term = get_term(&a.state).await;
+    let leader = match get_role(&a.state).await {
+        raft::Role::Leader => 0,
+        _ => 1,
+    };
+
+    for (job, slow) in [("follower", 1 - leader), ("leader", leader)] {
+        // Writing to a pipe that nobody reads hangs
+        let pipe = dirs[slow].join(format!("jobs-{}.partial", ports[slow]));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (submit_pool, addr) = (pool.clone(), format!("http://127.0.0.1:{}", ports[leader]));
+        let submitted = tokio::spawn(async move {
+            let tasks = vec![make_proto_task("a", vec![]).try_into().unwrap()];
+            agent::client::submit_job(&submit_pool, &addr, job.to_string(), tasks).await
+        });
+        // Longer than the leader goes on without a majority
+        let ticks = run_raft_ticks(&states, &pool, Duration::from_secs(4));
+        let ticked = tokio::time::timeout(Duration::from_secs(8), ticks).await;
+        let is_finished = submitted.is_finished();
+        let is_saved = {
+            let s = states[slow].read().await;
+            s.saved_version() >= s.raft.data_version
+        };
+
+        // Lets the write fail, the next one works again
+        let reader = std::fs::File::options().read(true).write(true).open(&pipe);
+        std::fs::remove_file(&pipe).unwrap();
+        run_raft_ticks(&states, &pool, Duration::from_secs(2)).await;
+        drop(reader.unwrap());
+
+        assert!(ticked.is_ok(), "A new election started");
+        assert!(!is_finished, "Confirmed before it was saved");
+        assert!(!is_saved);
+        let result = submitted.await.unwrap();
+        if slow == leader {
+            assert!(result.is_err(), "Confirmed without being saved");
+        }
+        save(states[slow]).await.unwrap();
+        for state in states {
+            assert_eq!(get_term(state).await, term);
+            assert!(state.read().await.orchestrator.jobs.contains_key(job));
+        }
+        assert!(matches!(get_role(states[leader]).await, raft::Role::Leader));
+    }
+
+    shutdown_node(a);
+    shutdown_node(b);
+    for dir in dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn votes_are_remembered_after_a_restart() {
     let dir = temp_dir();
     let new_state = || {
@@ -2574,10 +2640,10 @@ async fn votes_are_remembered_after_a_restart() {
         )
     };
 
-    let mut before = new_state();
-    before.load(&dir).unwrap();
-    assert!(vote(&mut before, "B"));
-    before.save().unwrap();
+    let before = RwLock::new(new_state());
+    before.write().await.load(&dir).unwrap();
+    assert!(vote(&mut *before.write().await, "B"));
+    save(&before).await.unwrap();
 
     let mut after = new_state();
     after.load(&dir).unwrap();
@@ -3289,8 +3355,9 @@ async fn nodes_with_jobs_of_different_clusters_do_not_join() {
         run_raft_ticks(&[&node.state], &pool, Duration::from_millis(1200)).await;
         let mut s = node.state.write().await;
         submit_tasks_to_orchestrator(&mut s, job, vec![make_proto_task("a", vec![])]);
-        s.raft.bump_data_version();
-        s.save().unwrap();
+        s.jobs_changed();
+        drop(s);
+        save(&node.state).await.unwrap();
     }
     let known = |node: &TestNode, id: &str, port: u16| {
         let (state, peer) = (node.state.clone(), make_peer(id, port));

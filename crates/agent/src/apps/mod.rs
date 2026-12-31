@@ -287,7 +287,12 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 || matches!(s.raft.role, Role::Leader)
                 || s.uptime_secs() > SYNC_TIMEOUT_SECS;
             let version = Some(s.raft.data_version);
-            if !ready || (version == last_version && last_check.elapsed() < CHECK_INTERVAL) {
+            // Otherwise a crash could bring back an app whose data is already deleted
+            let is_saved = s.saved_version() >= s.raft.data_version;
+            if !ready
+                || !is_saved
+                || (version == last_version && last_check.elapsed() < CHECK_INTERVAL)
+            {
                 continue;
             }
             last_version = version;

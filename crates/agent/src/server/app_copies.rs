@@ -24,10 +24,11 @@ use crate::{
         copies::{self, Key, key},
         data::AppData,
     },
+    node::state::save,
     orchestrator::now_ms,
     server::{
         app_data::{failed, fill_volumes, send_volumes},
-        node_agent::NodeAgentService,
+        node_agent::{NodeAgentService, save_failed},
     },
 };
 
@@ -287,15 +288,22 @@ impl NodeAgentService {
         }
     }
 
+    pub(super) async fn list_own_copies(&self) -> Vec<CopyInfo> {
+        let dir = self.state.read().await.copies_dir();
+        copies::list(&dir)
+    }
+
     async fn own_copies(&self) -> NodeCopies {
-        let s = self.state.read().await;
-        let dir = s.copies_dir();
+        let (dir, limit_bytes, errors) = {
+            let s = self.state.read().await;
+            (s.copies_dir(), s.copy_limit, s.copy_errors.clone())
+        };
         // It does not exist before the first copy
         let _ = fs::create_dir_all(&dir);
         NodeCopies {
             copies: copies::list(&dir),
-            limit_bytes: s.copy_limit,
-            errors: s.copy_errors.clone(),
+            limit_bytes,
+            errors,
             free_bytes: copies::usable_bytes(&dir),
         }
     }
@@ -487,7 +495,7 @@ impl NodeAgentService {
 
     /// Newest copy of an app, without a source if it is on this node
     pub(super) async fn newest_copy(&self, app: &App) -> Option<(CopyInfo, Option<CopySource>)> {
-        let own = copies::list(&self.state.read().await.copies_dir());
+        let own = self.list_own_copies().await;
         let known = self.get_apps(Request::new(GetAppsRequest {})).await;
         let known = known.map_or(vec![], |r| r.into_inner().copies);
         known
@@ -576,6 +584,8 @@ impl NodeAgentService {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // After a crash it would do the same
+        save(&self.state).await.map_err(save_failed)?;
         data.remove_volumes().await.map_err(|e| {
             failed(format!(
                 "The app is removed, but its volumes are still there: {}",
@@ -589,6 +599,7 @@ impl NodeAgentService {
         &self,
         req: RestoreAppRequest,
     ) -> Result<Response<ChangeAppResponse>, Status> {
+        let own_copies = self.list_own_copies().await;
         let (old, sources) = {
             let s = self.state.read().await;
             let old = s.orchestrator.apps.get(&req.app_id).cloned();
@@ -607,7 +618,7 @@ impl NodeAgentService {
             if !s.knows_all_copies() {
                 return Err(Status::unavailable(COPIES_UNKNOWN));
             }
-            (old, s.copy_sources())
+            (old, s.copy_sources(own_copies))
         };
         let created_ms = old.as_ref().map_or(req.created_ms, |a| a.created_ms);
         let sources: Vec<(CopyInfo, CopySource)> = sources
