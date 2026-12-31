@@ -49,7 +49,7 @@ impl From<&RaftNode> for SavedRaft {
 pub struct Snapshot {
     raft: SavedRaft,
     version: DataVersion,
-    pub jobs: Option<ReplicateJobsRequest>,
+    jobs: Option<ReplicateJobsRequest>,
 }
 
 /// Keeps the raft state and the jobs on disk

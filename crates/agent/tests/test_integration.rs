@@ -2657,6 +2657,46 @@ async fn a_leader_with_a_broken_disk_is_replaced() {
 }
 
 #[tokio::test]
+async fn cancelled_and_waiting_saves_are_tracked() {
+    let dir = temp_dir();
+    let state = RwLock::new(NodeState::new(
+        "A".to_string(),
+        "test-host".to_string(),
+        "127.0.0.1".to_string(),
+        7070,
+        Orchestrator::new(DrfScheduler),
+    ));
+    state.write().await.load(&dir).unwrap();
+    {
+        let mut s = state.write().await;
+        s.orchestrator
+            .apps
+            .insert("a".to_string(), Default::default());
+        s.jobs_changed();
+    }
+    // Goes on writing after it is cancelled
+    assert!(futures::poll!(Box::pin(save(&state))).is_pending());
+    save(&state).await.unwrap();
+    assert_eq!(state.read().await.saved_apps.len(), 1);
+
+    // The second save starts while the first one ends, and hangs
+    state.write().await.jobs_changed();
+    let mut first = Box::pin(save(&state));
+    assert!(futures::poll!(&mut first).is_pending());
+    state.write().await.raft.term += 1;
+    let pipe = dir.join("raft-7070.partial");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let both = futures::future::join(save(&state), first);
+    let ended = tokio::time::timeout(Duration::from_millis(500), both).await;
+    let is_noticed = state.read().await.unsaved_since.is_some();
+    drop(std::fs::File::options().read(true).write(true).open(&pipe));
+    assert!(ended.is_err());
+    assert!(is_noticed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn votes_are_remembered_after_a_restart() {
     let dir = temp_dir();
     let new_state = || {

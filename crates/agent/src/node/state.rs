@@ -68,23 +68,27 @@ pub async fn save(state: &RwLock<NodeState>) -> io::Result<()> {
     };
     // Locked before the state is read, so that an older state never replaces a newer one
     let mut storage = storage.lock_owned().await;
-    let (snapshot, term, version) = {
+    let (snapshot, term, version, apps) = {
         let mut s = state.write().await;
         s.complete_jobs();
         s.unsaved_since.get_or_insert_with(Instant::now);
         let snapshot = storage.snapshot(&s.raft, || s.jobs_request());
-        (snapshot, s.raft.term, s.raft.data_version)
+        let version = s.raft.data_version;
+        let apps = (version != s.saved_version)
+            .then(|| s.orchestrator.apps.values().cloned().collect::<Vec<_>>());
+        (snapshot, s.raft.term, version, apps)
     };
-    let apps = snapshot.jobs.as_ref().map(|j| j.apps.clone());
-    tokio::task::spawn_blocking(move || storage.save(snapshot))
+    // The next save has to wait until the state knows about this one
+    let (result, _storage) = tokio::task::spawn_blocking(move || (storage.save(snapshot), storage))
         .await
-        .map_err(io::Error::other)??;
+        .map_err(io::Error::other)?;
+    result?;
     let mut s = state.write().await;
     s.unsaved_since = None;
-    s.saved_term = s.saved_term.max(term);
-    if version > s.saved_version {
-        s.saved_version = version;
-        s.saved_apps = apps.unwrap_or_default();
+    s.saved_term = term;
+    s.saved_version = version;
+    if let Some(apps) = apps {
+        s.saved_apps = apps;
     }
     Ok(())
 }
