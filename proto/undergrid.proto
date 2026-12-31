@@ -219,8 +219,8 @@ message GetNodesRequest {}
 
 message GetNodesResponse {
     repeated NodeInfo nodes = 1;
-    // Empty without a leader
-    string leader_id = 2;
+    // Not set without a leader
+    optional string leader_id = 2;
 }
 
 message UpdateNodeRequest {

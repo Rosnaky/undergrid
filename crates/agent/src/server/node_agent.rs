@@ -502,7 +502,7 @@ impl NodeAgent for NodeAgentService {
                     .filter(|_| is_leader)
                     .map(|(id, r)| (id.clone(), ResourceSnapshot::from(r)))
                     .collect::<HashMap<_, _>>(),
-                own_id.or(s.raft.leader_id.clone()).unwrap_or_default(),
+                own_id.or(s.raft.leader_id.clone()),
             )
         };
         // Nodes send their resources only to the leader

@@ -3535,7 +3535,11 @@ volumes: {data: {}}
         let mut client = pool.get(&addr(i)).await.unwrap();
         let known = client.get_nodes(GetNodesRequest {}).await.unwrap();
         let known = known.into_inner();
-        assert!(nodes.iter().any(|n| n.node_id == known.leader_id));
+        assert!(
+            nodes
+                .iter()
+                .any(|n| Some(&n.node_id) == known.leader_id.as_ref())
+        );
         assert_eq!(known.nodes.len(), 2);
         assert!(known.nodes.iter().all(|n| n.resources.is_some()));
     }
