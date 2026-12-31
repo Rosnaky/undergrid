@@ -193,6 +193,22 @@ async fn check_edits(remote: &mut Remote, blob: &str) {
             remote.save(&odd, &rows).await.unwrap();
             assert_eq!(remote.load(&odd).await.rows, [["1", "new"].map(some)]);
         }
+        // Making a table again keeps the rows that belong to it
+        let rebuild = "CREATE TABLE new (id INTEGER PRIMARY KEY); \
+                       INSERT INTO new SELECT id FROM parent; DROP TABLE parent; \
+                       ALTER TABLE new RENAME TO parent; PRAGMA foreign_keys = ON;";
+        let sql = "CREATE TABLE parent (id INTEGER PRIMARY KEY); INSERT INTO parent VALUES (1); \
+                   CREATE TABLE child (id REFERENCES parent ON DELETE CASCADE); \
+                   INSERT INTO child VALUES (1);";
+        remote.sql(sql, true).await.unwrap();
+        let late = format!("SELECT 1; PRAGMA foreign_keys = OFF; {rebuild}");
+        let error = remote.sql(&late, true).await.unwrap_err();
+        assert!(error.contains("before all other SQL"));
+        let sql = format!("-- new table\nPRAGMA foreign_keys=OFF; {rebuild}");
+        remote.sql(&sql, true).await.unwrap();
+        let count = remote.sql("SELECT count(*) + 40 FROM child", false).await;
+        assert!(count.unwrap().contains("41"));
+
         // The app writes between reading and writing
         let sql = "SELECT count(*) FROM ticks; \
                    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000000) \

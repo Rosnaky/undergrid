@@ -22,6 +22,9 @@ pub struct SettingsTab {
     deployment: String,
     number: u64,
     selected: usize,
+    /// Lines of .env with a variable. They stay the same while a value is typed,
+    /// or a missing quote would hide the ones after it
+    lines: Vec<usize>,
     /// Lines of .env with a visible value
     shown: HashSet<usize>,
     as_text: bool,
@@ -34,8 +37,11 @@ impl SettingsTab {
         let text = |f: &BundledFile| std::str::from_utf8(&f.data).ok().map(to_editor);
         let env = files.iter().position(|f| f.path == ENV);
         let first = files.iter().position(|f| !f.is_dir());
+        let texts: Vec<_> = files.iter().map(text).collect();
+        let env_text = env.and_then(|i| texts[i].as_deref());
         Self {
-            texts: files.iter().map(text).collect(),
+            lines: variables(env_text.unwrap_or_default()),
+            texts,
             selected: env.or(first).unwrap_or_default(),
             files: Some(files),
             deployment,
@@ -95,8 +101,8 @@ fn variable(line: &str) -> Option<(&str, &str)> {
     (!bare.is_empty() && bare.chars().all(is_name)).then_some((name, value))
 }
 
-/// Variables on a single line, with the number of the line
-fn variables(text: &str) -> Vec<(usize, &str, &str)> {
+/// Numbers of the lines with a variable that ends in the same line
+fn variables(text: &str) -> Vec<usize> {
     let mut found = vec![];
     // Of a value that goes on in the next line
     let mut open_quote = None;
@@ -107,14 +113,14 @@ fn variables(text: &str) -> Vec<(usize, &str, &str)> {
             }
             continue;
         }
-        let Some((name, value)) = variable(line) else {
+        let Some((_, value)) = variable(line) else {
             continue;
         };
         let value_start = value.trim_start();
         let quote = value_start.chars().next().filter(|c| "\"'".contains(*c));
         open_quote = quote.filter(|q| !value_start[1..].contains(*q));
         if open_quote.is_none() {
-            found.push((i, name, value));
+            found.push(i);
         }
     }
     found
@@ -160,7 +166,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
         .iter()
         .any(|(i, p)| *i == tab.selected && p == ENV);
     if is_env {
-        ui.checkbox(&mut tab.as_text, "Show everything as text");
+        let as_text = ui.checkbox(&mut tab.as_text, "Show everything as text");
+        if as_text.changed() {
+            let text = tab.texts[tab.selected].as_deref();
+            tab.lines = variables(text.unwrap_or_default());
+        }
     }
     ui.add_space(4.0);
     let as_text = tab.as_text;
@@ -169,7 +179,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
         match tab.texts.get_mut(tab.selected).and_then(Option::as_mut) {
             None => drop(ui.weak("This file is not text")),
             Some(text) if is_env && !as_text => {
-                show_env(ui, tab.number, text, &mut tab.shown, &mut tab.new_name);
+                show_env(
+                    ui,
+                    tab.number,
+                    text,
+                    &mut tab.lines,
+                    &mut tab.shown,
+                    &mut tab.new_name,
+                );
             }
             Some(text) => {
                 ui.add(
@@ -227,12 +244,17 @@ fn show_env(
     ui: &mut egui::Ui,
     number: u64,
     text: &mut String,
+    lines: &mut Vec<usize>,
     shown: &mut HashSet<usize>,
     new_name: &mut String,
 ) {
     let mut changed = None;
     egui::Grid::new("env").num_columns(3).show(ui, |ui| {
-        for (i, name, value) in variables(text) {
+        let all: Vec<&str> = text.split('\n').collect();
+        for i in lines.iter().copied() {
+            let Some((name, value)) = all.get(i).and_then(|line| variable(line)) else {
+                continue;
+            };
             ui.monospace(name);
             let mut value = value.to_string();
             let is_shown = shown.contains(&i);
@@ -266,6 +288,7 @@ fn show_env(
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
+            lines.push(text.matches('\n').count());
             text.push_str(&line);
             text.push('\n');
             new_name.clear();
@@ -365,10 +388,12 @@ mod tests {
     #[test]
     fn env_keeps_comments_and_order() {
         let text = "# A=1\nA=1\n\nexport B=\"x=y\"\nnot a value\nC=";
-        let expected = [(1, "A", "1"), (3, "export B", "\"x=y\""), (5, "C", "")];
-        assert_eq!(variables(text), expected);
+        assert_eq!(variables(text), [1, 3, 5]);
+        let line = |i: usize| variable(text.split('\n').nth(i).unwrap()).unwrap();
+        assert_eq!(line(3), ("export B", "\"x=y\""));
+        assert_eq!(line(5), ("C", ""));
         let text_with_key = "KEY=\"-----\nsecret==\n-----\"\nD=4";
-        assert_eq!(variables(text_with_key), [(3, "D", "4")]);
+        assert_eq!(variables(text_with_key), [3]);
         assert_eq!(
             set_line(text, 1, "A=2"),
             "# A=1\nA=2\n\nexport B=\"x=y\"\nnot a value\nC="

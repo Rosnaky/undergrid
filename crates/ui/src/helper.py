@@ -1,5 +1,6 @@
 # Runs in a container that has a volume of an app in /volume
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -9,6 +10,9 @@ import time
 COLUMN, ROW, NULL = "\x1f", "\x1e", "\x1d"
 MAX_FILE = 1024 * 1024
 MAX_ROWS = 1000
+FOREIGN_KEYS = re.compile(
+    r"(?:\s|--[^\n]*\n|/\*.*?\*/)*PRAGMA\s+(?:\w+\.)?foreign_keys\b(.*)", re.I | re.S
+)
 
 
 def send(rows):
@@ -121,9 +125,6 @@ def save(path):
 
 def run_sql(path, writable):
     db = connect(path, writable == "yes")
-    # Later errors undo everything. SQL that reads first could not write
-    # anymore if the app wrote meanwhile, so this waits for its turn at once
-    db.execute("BEGIN IMMEDIATE" if writable == "yes" else "BEGIN")
     statement = ""
     for part in (sys.stdin.read() + "\n").split(";"):
         statement += part + ";"
@@ -132,6 +133,18 @@ def run_sql(path, writable):
         text, statement = statement.strip(" \n;"), ""
         if not text:
             continue
+        foreign_keys = FOREIGN_KEYS.match(text)
+        if db.in_transaction:
+            # SQLite would ignore it, and dropping a table could empty others
+            if foreign_keys and re.search("off|0|no|false", foreign_keys[1], re.I):
+                sys.exit(
+                    "Foreign keys can only be turned off before all other SQL, "
+                    "nothing was changed"
+                )
+        elif not foreign_keys:
+            # Later errors undo everything. SQL that reads first could not write
+            # anymore if the app wrote meanwhile, so this waits for its turn at once
+            db.execute("BEGIN IMMEDIATE" if writable == "yes" else "BEGIN")
         cursor = db.execute(text)
         columns = cursor.description
         if columns:
@@ -147,7 +160,8 @@ def run_sql(path, writable):
             print(f"{cursor.rowcount} rows changed\n")
     if statement.strip(" \n;"):
         sys.exit("The last statement is not complete, nothing was changed")
-    db.execute("COMMIT")
+    if db.in_transaction:
+        db.execute("COMMIT")
 
 
 try:

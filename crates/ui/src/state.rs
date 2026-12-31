@@ -541,6 +541,38 @@ mod tests {
     }
 
     #[test]
+    fn missing_quote_hides_no_variables() {
+        let mut window = window("http://127.0.0.1:1");
+        let mut page = AppPage::new("pineventory".to_string());
+        page.open_env("A=\"one\"\nB=two");
+        window.state_mut().app = Some(page);
+        window.run_steps(3);
+        window.get_all_by_label("Show").next().unwrap().click();
+        window.run_steps(3);
+        window.get_all_by_value("\"one\"").next().unwrap().focus();
+        window.run_steps(3);
+        window.key_press(egui::Key::End);
+        window.key_press(egui::Key::Backspace);
+        window.run_steps(3);
+        window.get_by_label("A");
+        window.get_by_label("B");
+        let settings = &window.state().app.as_ref().unwrap().settings;
+        assert_eq!(settings.text(), "A=\"one\nB=two");
+
+        // After the visible value of A
+        let inputs = window.get_all_by_role(egui::accesskit::Role::TextInput);
+        let new_name = inputs.into_iter().nth(1).unwrap();
+        new_name.focus();
+        new_name.type_text("NEW");
+        window.run_steps(3);
+        window.get_by_label("Add").click();
+        window.run_steps(3);
+        window.get_by_label("NEW");
+        let settings = &window.state().app.as_ref().unwrap().settings;
+        assert_eq!(settings.text(), "A=\"one\nB=two\nNEW=\n");
+    }
+
+    #[test]
     fn settings_wait_for_an_answer() {
         let mut window = window("http://127.0.0.1:1");
         let mut page = AppPage::new("pineventory".to_string());
