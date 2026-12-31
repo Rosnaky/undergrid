@@ -2758,19 +2758,28 @@ services:
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
+    let web_start = || {
+        let output = std::process::Command::new("docker")
+            .args(["inspect", "-f", "{{.State.Running}} {{.State.StartedAt}}"])
+            .arg(format!("{}-web-1", project))
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let first_start = web_start();
+    let restarted = || {
+        let start = web_start();
+        start.starts_with("true") && start != first_start
+    };
     std::process::Command::new("docker")
         .args(["kill", web_container().trim()])
         .output()
         .unwrap();
-    assert!(web_container().is_empty());
     let deadline = Instant::now() + Duration::from_secs(25);
-    while web_container().is_empty() && Instant::now() < deadline {
+    while !restarted() && Instant::now() < deadline {
         sleep(Duration::from_millis(500)).await;
     }
-    assert!(
-        !web_container().is_empty(),
-        "Killed service was not restarted"
-    );
+    assert!(restarted(), "Killed service was not restarted");
 
     let change = ChangeAppRequest {
         app_id: "test".to_string(),
