@@ -7,7 +7,6 @@ use mesh::undergrid::{AppReport, GetAppLogsRequest, GetAppVolumesRequest};
 use crate::{
     pages::{
         commands::{self, CommandsTab},
-        database::{self, DatabaseTab},
         files::{self, FilesTab},
         new_number,
         settings::{self, SettingsTab},
@@ -21,7 +20,6 @@ const LOG_INTERVAL: Duration = Duration::from_secs(3);
 enum Tab {
     Logs,
     Settings,
-    Database,
     Files,
     Commands,
 }
@@ -42,7 +40,6 @@ pub struct AppPage {
 
     pub volumes: Option<Vec<String>>,
     pub settings: SettingsTab,
-    pub database: DatabaseTab,
     pub files: FilesTab,
     pub commands: CommandsTab,
 }
@@ -60,7 +57,6 @@ impl AppPage {
             logs_at: None,
             volumes: None,
             settings: SettingsTab::default(),
-            database: DatabaseTab::default(),
             files: FilesTab::default(),
             commands: CommandsTab::default(),
         }
@@ -74,7 +70,7 @@ impl AppPage {
 
     /// Something was edited but not saved
     pub fn is_changed(&self) -> bool {
-        self.settings.is_changed() || self.database.is_changed() || self.files.is_changed()
+        self.settings.is_changed() || self.files.is_changed()
     }
 }
 
@@ -89,7 +85,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
         for (tab, name) in [
             (Tab::Logs, "Logs"),
             (Tab::Settings, "Settings"),
-            (Tab::Database, "Database"),
             (Tab::Files, "Files"),
             (Tab::Commands, "Commands"),
         ] {
@@ -110,7 +105,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
     ui.push_id(page.number, |ui| match tab {
         Tab::Logs => show_logs(ui, state),
         Tab::Settings => settings::show(ui, state),
-        Tab::Database => database::show(ui, state),
         Tab::Files => files::show(ui, state),
         Tab::Commands => commands::show(ui, state),
     });

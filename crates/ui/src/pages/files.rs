@@ -8,7 +8,7 @@ use crate::{
         app::{load, volumes},
         from_editor, gigabytes, new_number, path_input, pick_folder, to_editor,
     },
-    remote::{help, rows},
+    remote::help,
     state::State,
 };
 
@@ -24,6 +24,7 @@ pub struct FilesTab {
     replace: bool,
 }
 
+#[derive(Debug, PartialEq)]
 struct Entry {
     kind: String,
     size: u64,
@@ -37,6 +38,22 @@ struct OpenFile {
     data: String,
     old: String,
     text: String,
+}
+
+/// Read what list_files of helper.sh prints, folders first
+fn entries(output: &[u8]) -> Vec<Entry> {
+    let text = String::from_utf8_lossy(output);
+    let entry = |line: &str| {
+        let mut parts = line.splitn(3, '/');
+        Some(Entry {
+            kind: parts.next()?.to_string(),
+            size: parts.next()?.parse().ok()?,
+            name: parts.next()?.to_string(),
+        })
+    };
+    let mut entries: Vec<_> = text.split('\0').filter_map(entry).collect();
+    entries.sort_by(|a, b| (a.kind != "dir", &a.name).cmp(&(b.kind != "dir", &b.name)));
+    entries
 }
 
 impl FilesTab {
@@ -143,15 +160,7 @@ fn list(state: &mut State, folder: String) {
         |mut client, app| async move {
             let args = ["list_files", folder.as_str()];
             let output = help(&mut client, &app, &volume, &args, vec![]).await?;
-            let entries = rows(&output).into_iter().filter_map(|row| {
-                let mut cells = row.into_iter().flatten();
-                Some(Entry {
-                    kind: cells.next()?,
-                    size: cells.next()?.parse().ok()?,
-                    name: cells.next()?,
-                })
-            });
-            Ok((folder, entries.collect()))
+            Ok((folder, entries(&output)))
         },
         |page, (folder, entries)| {
             page.files.folder = folder;
@@ -309,4 +318,27 @@ fn show_transfer(ui: &mut egui::Ui, state: &mut State) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_are_read() {
+        assert!(entries(b"").is_empty());
+        let entry = |kind: &str, size, name: &str| Entry {
+            kind: kind.to_string(),
+            size,
+            name: name.to_string(),
+        };
+        assert_eq!(
+            entries(b"file/3/a\nb\0other/0/c\0dir/0/z\0"),
+            [
+                entry("dir", 0, "z"),
+                entry("file", 3, "a\nb"),
+                entry("other", 0, "c")
+            ]
+        );
+    }
 }

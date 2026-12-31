@@ -1,8 +1,9 @@
 use eframe::egui;
+use mesh::undergrid::run_in_app_request::Place;
 
 use crate::{
     pages::app::{load, running_services},
-    remote::run_in_service,
+    remote::run,
     state::State,
 };
 
@@ -32,7 +33,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
             ui.selectable_value(&mut tab.service, service.clone(), service);
         }
     });
-    let mut run = false;
+    let mut is_started = false;
     ui.horizontal(|ui| {
         let input = ui.add(
             egui::TextEdit::singleline(&mut tab.command)
@@ -43,7 +44,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
         let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let can_run = !page.is_loading && !tab.command.trim().is_empty();
         let clicked = ui.add_enabled(can_run, egui::Button::new("Run")).clicked();
-        run = can_run && (clicked || enter);
+        is_started = can_run && (clicked || enter);
     });
     let mut output = tab.output.as_str();
     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
@@ -53,7 +54,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
                 .desired_width(f32::INFINITY),
         );
     });
-    if !run {
+    if !is_started {
         return;
     }
     let (service, command) = (tab.service.clone(), tab.command.clone());
@@ -61,7 +62,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
     load(
         state,
         |mut client, app| async move {
-            let result = run_in_service(&mut client, &app, &service, &command, &[], vec![]).await?;
+            let result = run(
+                &mut client,
+                &app,
+                Place::Service(service),
+                &command,
+                &[],
+                vec![],
+            )
+            .await?;
             let mut output = String::from_utf8_lossy(&result.stdout).to_string();
             output += &String::from_utf8_lossy(&result.stderr);
             if result.truncated {

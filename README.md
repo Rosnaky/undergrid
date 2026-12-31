@@ -59,13 +59,10 @@ The PC does not have to be a node, but it has to be on the same tailnet. Enter t
 
 Open an app to look inside of it on whichever machine it runs
 - **Settings:** the `.env` and the other files it was deployed with. Saving deploys the app again.
-- **Database:** tables of Postgres and SQLite. Changes to rows are shown as SQL first, and nothing is saved if a row was changed by someone else meanwhile. Your own SQL can only read until you allow changes.
 - **Files:** look at the files in its volumes and edit text files up to 1 MB. The app stays on.
-- **Commands:** run a command inside of one of its containers.
+- **Commands:** run a command inside of one of its containers. For a database, use the tool that is in its container, like `psql -U <user> -c "select * from items limit 20"` for Postgres.
 
 The folder you deployed from does not change, so use "Save to folder" after you changed the settings. If something went wrong with the data, the way back is the last [copy](#copies-of-apps).
-
-Files and SQLite use a small helper container with `python:3-alpine`, which the machine downloads the first time.
 
 Windows warns about the program the first time, since it is not signed. On Linux, "Browse..." needs a desktop with file dialogs, like GNOME or KDE. You can always type the path.
 
