@@ -113,7 +113,7 @@ impl Target {
 #[derive(Default)]
 pub struct Snapshot {
     pub nodes: Vec<Node>,
-    pub leader_id: String,
+    pub leader_id: Option<String>,
     pub apps: GetAppsResponse,
     pub jobs: Vec<JobSnapshot>,
     /// Why apps and jobs are missing

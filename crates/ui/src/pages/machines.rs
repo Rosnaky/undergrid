@@ -30,7 +30,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
                     }
                     None => drop(ui.colored_label(BAD, "does not answer")),
                 }
-                if info.node_id == snapshot.leader_id {
+                if Some(&info.node_id) == snapshot.leader_id.as_ref() {
                     ui.weak("leader").on_hover_text(
                         "Decides what runs where. Another machine takes over if needed",
                     );
