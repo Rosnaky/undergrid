@@ -394,8 +394,6 @@ message RunInAppRequest {
     }
     repeated string command = 4;
     bytes input = 5;
-    // Only for volumes
-    bool with_python = 6;
 }
 
 message RunInAppResponse {

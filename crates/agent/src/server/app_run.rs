@@ -2,13 +2,10 @@ use mesh::undergrid::{RunInAppRequest, RunInAppResponse, run_in_app_request::Pla
 use tonic::Status;
 
 use crate::{
-    apps::{data::HELPER_IMAGE, run},
+    apps::run,
     client::client_pool::Client,
     server::{app_data::failed, node_agent::NodeAgentService},
 };
-
-/// For SQLite, which Alpine does not have
-const PYTHON_IMAGE: &str = "python:3-alpine";
 
 impl NodeAgentService {
     /// Client for the node of an app, or None if it is this one
@@ -43,13 +40,8 @@ impl NodeAgentService {
                 run::run_in_service(data.exec(service, &req.command), &req.input).await
             }
             Some(Place::Volume(volume)) => {
-                let image = if req.with_python {
-                    PYTHON_IMAGE
-                } else {
-                    HELPER_IMAGE
-                };
                 // Can take long, and the app is not watched while it is locked
-                run::pull_missing(image).await.map_err(failed)?;
+                run::pull_helper().await.map_err(failed)?;
                 // Not in the middle of a copy or a move
                 let _lock = self.lock_app(&req.app_id).await?;
                 let (_, data) = self.placed_app(&req.app_id).await?;
@@ -57,7 +49,7 @@ impl NodeAgentService {
                 let mut s = self.state.write().await;
                 s.changed_apps.insert(req.app_id.clone());
                 drop(s);
-                run::run_in_volume(&volume, image, &req.command, &req.input).await
+                run::run_in_volume(&volume, &req.command, &req.input).await
             }
             None => return Err(Status::invalid_argument("Missing service or volume")),
         }

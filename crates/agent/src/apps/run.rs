@@ -6,18 +6,21 @@ use tokio::{
     process::Command,
 };
 
-use crate::apps::compose::{START_TIMEOUT, TIMEOUT, docker, output};
+use crate::apps::{
+    compose::{START_TIMEOUT, TIMEOUT, docker, output},
+    data::HELPER_IMAGE,
+};
 
 const MAX_OUTPUT: u64 = 3 * 1024 * 1024;
 const MAX_ERRORS: u64 = 64 * 1024;
 
-/// Download an image if it is missing
-pub async fn pull_missing(image: &str) -> Result<(), String> {
+/// Download the image for `run_in_volume` if it is missing
+pub async fn pull_helper() -> Result<(), String> {
     let mut inspect = docker();
-    inspect.args(["image", "inspect", image]);
+    inspect.args(["image", "inspect", HELPER_IMAGE]);
     if output(inspect, None, TIMEOUT).await.is_err() {
         let mut pull = docker();
-        pull.args(["pull", "--quiet", image]);
+        pull.args(["pull", "--quiet", HELPER_IMAGE]);
         output(pull, None, START_TIMEOUT).await?;
     }
     Ok(())
@@ -26,7 +29,6 @@ pub async fn pull_missing(image: &str) -> Result<(), String> {
 /// Run a command in a new container that only has the volume
 pub async fn run_in_volume(
     volume: &str,
-    image: &str,
     command: &[String],
     input: &[u8],
 ) -> Result<RunInAppResponse, String> {
@@ -36,7 +38,7 @@ pub async fn run_in_volume(
         .args(["--name", &name, "-w", "/volume", "-v"])
         // Docker would change the owner of an empty volume
         .arg(format!("{}:/volume:nocopy", volume))
-        .arg(image)
+        .arg(HELPER_IMAGE)
         // The container goes on if the agent stops
         .args(["timeout", "-s", "KILL", &TIMEOUT.as_secs().to_string()])
         .args(command);

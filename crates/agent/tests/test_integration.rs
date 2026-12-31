@@ -3469,7 +3469,6 @@ volumes: {data: {}}
             place: Some(place),
             command: ["sh", "-c", script].map(String::from).to_vec(),
             input: b"in".to_vec(),
-            with_python: false,
         };
         let response = other.run_in_app(request).await;
         response
