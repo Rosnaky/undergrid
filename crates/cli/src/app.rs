@@ -158,7 +158,10 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
             }
             app.empty |= data == Some(Data::Fresh);
             let response = client
-                .deploy_app(DeployAppRequest { app: Some(app) })
+                .deploy_app(DeployAppRequest {
+                    app: Some(app),
+                    ..Default::default()
+                })
                 .await
                 .map_err(message)?
                 .into_inner();

@@ -219,6 +219,8 @@ message GetNodesRequest {}
 
 message GetNodesResponse {
     repeated NodeInfo nodes = 1;
+    // Not set without a leader
+    optional string leader_id = 2;
 }
 
 message UpdateNodeRequest {
@@ -232,6 +234,12 @@ message UpdateNodeResponse {
 }
 
 // Submit Job Request
+
+message GetJobsRequest {}
+
+message GetJobsResponse {
+    repeated JobSnapshot jobs = 1;
+}
 
 message SubmitJobRequest {
     string job_id = 1;
@@ -322,6 +330,8 @@ message AppReport {
 
 message DeployAppRequest {
     App app = 1;
+    // Refuse if another version than this one was deployed meanwhile
+    string replaces = 2;
 }
 
 enum AppAction {
@@ -356,6 +366,42 @@ message GetAppsResponse {
     repeated CopySource copies = 2;
     // Why an app has no new copy
     map<string, string> copy_errors = 3;
+}
+
+message GetAppFilesRequest {
+    string app_id = 1;
+}
+
+message GetAppFilesResponse {
+    // Encrypted compose project
+    bytes bundle = 1;
+}
+
+message GetAppVolumesRequest {
+    string app_id = 1;
+}
+
+message GetAppVolumesResponse {
+    repeated string volumes = 1;
+}
+
+message RunInAppRequest {
+    string app_id = 1;
+    oneof place {
+        string service = 2;
+        // In a new container with the volume in /volume
+        string volume = 3;
+    }
+    repeated string command = 4;
+    bytes input = 5;
+}
+
+message RunInAppResponse {
+    bytes stdout = 1;
+    bytes stderr = 2;
+    int32 exit_code = 3;
+    // There was more output
+    bool truncated = 4;
 }
 
 message GetAppLogsRequest {
@@ -511,10 +557,14 @@ service NodeAgent {
     rpc DispatchTask (DispatchTaskRequest) returns (DispatchTaskResponse);
     rpc ReportTaskResult (ReportTaskResultRequest) returns (ReportTaskResultResponse);
     rpc GetJobStatus (GetJobStatusRequest) returns (GetJobStatusResponse);
+    rpc GetJobs (GetJobsRequest) returns (GetJobsResponse);
     rpc DeployApp (DeployAppRequest) returns (ChangeAppResponse);
     rpc ChangeApp (ChangeAppRequest) returns (ChangeAppResponse);
     rpc GetApps (GetAppsRequest) returns (GetAppsResponse);
     rpc GetAppLogs (GetAppLogsRequest) returns (GetAppLogsResponse);
+    rpc GetAppFiles (GetAppFilesRequest) returns (GetAppFilesResponse);
+    rpc GetAppVolumes (GetAppVolumesRequest) returns (GetAppVolumesResponse);
+    rpc RunInApp (RunInAppRequest) returns (RunInAppResponse);
     rpc PushVolume (stream VolumeData) returns (PushVolumeResponse);
     rpc PullVolume (PullVolumeRequest) returns (stream VolumeData);
     rpc MoveApp (MoveAppRequest) returns (MoveAppResponse);

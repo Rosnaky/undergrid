@@ -293,14 +293,18 @@ fn handle_task_result_failure() {
         &"job-1".to_string(),
         &"a".to_string(),
         false,
-        make_output(1),
+        TaskOutput {
+            stderr: vec![b'x'; 1_000_000],
+            ..make_output(1)
+        },
     );
 
     assert!(result.is_ok());
-    assert!(matches!(
-        orch.jobs["job-1"].spec.tasks["a"].state,
-        TaskState::Failed { .. }
-    ));
+    let TaskState::Failed { error, .. } = &orch.jobs["job-1"].spec.tasks["a"].state else {
+        panic!("The task did not fail");
+    };
+    assert!(error.starts_with("exit code 1: xxx"));
+    assert_eq!(error.len(), 500);
 }
 
 #[test]

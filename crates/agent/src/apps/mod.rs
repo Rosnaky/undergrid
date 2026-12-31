@@ -1,6 +1,7 @@
 mod compose;
 pub mod copies;
 pub mod data;
+pub mod run;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -137,11 +138,7 @@ impl From<Vec<ServiceReport>> for Update {
 
 /// Unique for each deploy, since bundles start with a random nonce
 pub fn deployment(app: &App) -> String {
-    app.bundle
-        .iter()
-        .take(24)
-        .map(|b| format!("{:02x}", b))
-        .collect()
+    secrets::deployment(&app.bundle)
 }
 
 fn retry_delay(failures: u32) -> Duration {

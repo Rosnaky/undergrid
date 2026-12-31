@@ -20,7 +20,7 @@ cd undergrid
 
 This installs what the build needs, like `protobuf-compiler`, builds Undergrid, starts the agent as a service and installs the `undergrid` command. The agent also starts at boot. You can delete the repository afterwards.
 
-The first machine creates a token in `~/.undergrid/token`. **Copy it to the other machines before you install there**, since requests without it are rejected. [Adding a machine](#adding-a-machine) has all the steps. Anyone with the token can run containers on all nodes.
+The first machine creates a token in `~/.undergrid/token`. **Copy it to the other machines before you install there**, since requests without it are rejected. [Adding a machine](#adding-a-machine) has all the steps. Anyone with the token can read and change the data and settings of all apps, and can run containers on all nodes.
 
 To use only one machine, or to try it without Tailscale, run `./install.sh --bind 127.0.0.1`.
 

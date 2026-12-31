@@ -220,18 +220,30 @@ impl Orchestrator {
             task.state = if success {
                 TaskState::Completed { output, duration }
             } else {
+                let error = format!(
+                    "exit code {}: {}",
+                    output.exit_code,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
                 TaskState::Failed {
-                    error: format!(
-                        "exit code {}: {}",
-                        output.exit_code,
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
+                    // All jobs must fit in one message
+                    error: error.chars().take(500).collect(),
                     duration,
                 }
             }
         }
 
         Ok(())
+    }
+
+    /// Update an app unless another version was deployed meanwhile
+    pub fn replace_app(&mut self, app: App, replaces: &str) -> Result<(), OrchestratorError> {
+        if self.apps.get(&app.id).map(deployment).as_deref() != Some(replaces) {
+            return Err(OrchestratorError::ValidationError(
+                "The app was changed meanwhile, load it again".to_string(),
+            ));
+        }
+        self.deploy_app(app)
     }
 
     /// Add an app, or update it on the node it already runs on
@@ -494,11 +506,7 @@ impl Orchestrator {
             .tasks
             .iter()
             .filter_map(|(id, task)| match &task.state {
-                TaskState::Failed { error, .. } => Some(format!(
-                    "{}: {}",
-                    id,
-                    error.chars().take(500).collect::<String>()
-                )),
+                TaskState::Failed { error, .. } => Some(format!("{}: {}", id, error)),
                 _ => None,
             })
             .collect();
