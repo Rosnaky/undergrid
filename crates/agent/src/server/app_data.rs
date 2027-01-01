@@ -269,7 +269,8 @@ impl NodeAgentService {
                 return Err(failed("The app is already on this node or unknown"));
             }
             if !s.has_room(&s.raft.node_id, &app) {
-                return Err(failed(no_room(&s.hostname)));
+                // The free memory changes all the time
+                return Err(Status::aborted(no_room(&s.hostname)));
             }
         }
         let data = self.app_data(&app.id).await;
