@@ -237,7 +237,7 @@ The minimum is 3. Changes since the copy are lost, so choose more than a reboot 
 
 The setting cannot be added or lowered while the node of the app is offline.
 
-So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. A machine that wakes up from sleep can run them for a few more seconds, and one that boots without a network for about a minute. This needs at least 3 nodes, and all of them have to run a version that knows the setting. A third node that is off still counts for a day.
+So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. A machine that wakes up from sleep can run them for a few more seconds, and one that boots without a network for about a minute. This needs at least 3 nodes, and all of them have to run a version that knows the setting. A third node that is off still counts for a day. With 5 or more nodes, apps can still run twice if several nodes were turned off one after another and then come back without reaching the rest.
 
 ## Submitting a job
 A job is a TOML file listing Docker tasks and what each one needs. Tasks with `depends_on` wait for their dependencies to finish; everything else runs in parallel across the cluster.
