@@ -3159,12 +3159,16 @@ async fn apps_move_if_new_limits_do_not_fit() {
         sleep(Duration::from_millis(100)).await;
     }
     let s = node.state.read().await;
-    assert!(
-        s.refused_moves
-            .contains_key(&("x".to_string(), "B".to_string()))
-    );
-    let text = s.describe_move(&s.orchestrator.apps["x"]);
+    let x = s.orchestrator.apps["x"].clone();
+    let text = s.describe_move(&x);
     assert!(text.contains("moving failed"), "{}", text);
+    assert_eq!(s.other_node(&x), None);
+    // A new version can try it again
+    let new = App {
+        bundle: vec![1; 24],
+        ..x
+    };
+    assert_eq!(s.other_node(&new).as_deref(), Some("B"));
 }
 
 // Needs Docker, which would block the heartbeats on a single thread

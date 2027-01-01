@@ -66,7 +66,7 @@ pub struct NodeState {
     pub copy_limit: u64,
     pub changed_apps: HashSet<String>, // got new files, maybe while they were stopped
     pub moving_apps: HashMap<String, String>, // app_id -> node it moves to, as its own cannot run it
-    pub refused_moves: HashMap<(String, String), (std::time::Instant, String)>, // app_id and node_id -> reason
+    pub refused_moves: HashMap<(String, String), (std::time::Instant, String)>, // deployment and node_id -> reason
     /// Last contact with a majority that has the same jobs and apps
     pub last_synced: Option<(SystemTime, Instant)>,
     woke_at: Option<Instant>,
@@ -499,8 +499,9 @@ impl NodeState {
         if self.moving_apps.contains_key(&app.id) {
             return "moving to a node with enough room".to_string();
         }
+        let current = deployment(app);
         let mut refused = self.refused_moves.iter();
-        match refused.find(|((id, _), _)| *id == app.id) {
+        match refused.find(|((refused, _), _)| *refused == current) {
             Some((_, (_, e))) => format!("its node has not enough room, but moving failed: {}", e),
             None => "its node has not enough room, moves once another one can take it".to_string(),
         }
@@ -510,7 +511,7 @@ impl NodeState {
     pub fn other_node(&self, app: &App) -> Option<String> {
         let mut nodes = self.free_resources_without(Some(app));
         nodes.retain(|n| {
-            let key = (app.id.clone(), n.node_id.clone());
+            let key = (deployment(app), n.node_id.clone());
             // A node that is back may still have the volumes from before the copy was used
             let is_known = app.restore.is_none() || self.knows_copies_of(&n.node_id);
             is_known

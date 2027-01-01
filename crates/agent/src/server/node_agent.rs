@@ -906,17 +906,7 @@ impl NodeAgent for NodeAgentService {
                 error: error.to_string(),
             }));
         }
-        let needs_move = {
-            let mut s = self.state.write().await;
-            // The new settings may work there
-            let refused = s.refused_moves.clone();
-            s.refused_moves.retain(|(id, _), _| *id != app.id);
-            let needs_move = s.needs_move(&app);
-            if needs_move.is_err() {
-                s.refused_moves = refused;
-            }
-            needs_move
-        };
+        let needs_move = self.state.read().await.needs_move(&app);
         app.needs_move = match needs_move {
             Ok(needs_move) => needs_move,
             Err(error) => {
