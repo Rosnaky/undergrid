@@ -247,7 +247,7 @@ impl NodeState {
     }
 
     fn since_contact(&self) -> Option<Duration> {
-        // The clock can be set back
+        // The clock can be set back, but only it notices when a virtual machine like WSL slept
         let (time, instant) = self.last_synced?;
         Some(instant.elapsed().max(time.elapsed().unwrap_or_default()))
     }

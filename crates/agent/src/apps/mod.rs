@@ -340,6 +340,14 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
 
         let mut ids: HashSet<String> = local_apps(&root).into_iter().collect();
         ids.extend(wanted.keys().cloned());
+        // An app that moved before it was deployed here leaves no files
+        troubles.retain(|id, _| ids.contains(id));
+        {
+            let mut guard = state.write().await;
+            let s = &mut *guard;
+            s.app_reports
+                .retain(|id, r| r.node_id != s.raft.node_id || ids.contains(id));
+        }
         for id in ids {
             let mut app = wanted.get(&id).cloned();
             // Otherwise a crash could bring back an app whose data is already deleted

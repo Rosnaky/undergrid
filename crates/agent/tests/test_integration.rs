@@ -4360,6 +4360,34 @@ async fn apps_of_lost_nodes_start_elsewhere() {
 }
 
 #[tokio::test]
+async fn reports_of_moved_apps_are_forgotten() {
+    let node = start_node("A", allocate_port()).await;
+    let dir = temp_dir();
+    node.state.write().await.load(&dir).unwrap();
+    {
+        let mut s = node.state.write().await;
+        s.record_contact();
+        for (id, node_id) in [("moved", "A"), ("other", "B")] {
+            let report = mesh::undergrid::AppReport {
+                app_id: id.to_string(),
+                node_id: node_id.to_string(),
+                failing: true,
+                ..Default::default()
+            };
+            s.app_reports.insert(id.to_string(), report);
+        }
+    }
+    let apps = tokio::spawn(agent::apps::run_apps(node.state.clone(), test_token()));
+    sleep(Duration::from_millis(1500)).await;
+    let s = node.state.read().await;
+    assert!(s.app_reports.keys().eq(["other"]));
+    drop(s);
+    apps.abort();
+    shutdown_node(node);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn app_that_waits_for_its_copy_can_be_moved() {
     use mesh::undergrid::{App, MoveAppRequest, Restore, node_agent_server::NodeAgent};
     use tonic::Request;
