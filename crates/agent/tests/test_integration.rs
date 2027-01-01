@@ -2854,6 +2854,7 @@ async fn app_is_deployed_restarted_and_removed() {
             memory_bytes: 1000,
             disk_bytes: 1000,
             bundle: make_bundle("test", compose),
+            auto_recover_minutes: Some(3),
             ..Default::default()
         }),
         ..Default::default()
@@ -2951,6 +2952,27 @@ services:
         assert!(s.saved_version() < s.raft.data_version);
     }
     std::fs::remove_dir(&blocked).unwrap();
+
+    // Without the majority it could soon run elsewhere
+    for id in ["B", "C"] {
+        node.state.write().await.raft.add_peer(make_peer(id, 1));
+    }
+    sleep(Duration::from_secs(4)).await;
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(121);
+    node.state.write().await.last_synced = Some(long_ago);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !web_container().is_empty() && Instant::now() < deadline {
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(web_container().is_empty(), "Runs although it is cut off");
+    for id in ["B", "C"] {
+        node.state.write().await.raft.remove_peer(id);
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while web_container().is_empty() && Instant::now() < deadline {
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(!web_container().is_empty(), "Does not start again");
 
     let change = ChangeAppRequest {
         app_id: "test".to_string(),
@@ -3398,7 +3420,7 @@ async fn follower_is_synced_once_it_has_the_leaders_version() {
         .await
         .unwrap();
     // Its apps may have moved to another node
-    assert!(!follower.state.read().await.synced);
+    assert!(!follower.state.read().await.last_synced.is_some());
 
     let mut request = leader.state.read().await.jobs_request();
     request.term = 1;
@@ -3411,7 +3433,7 @@ async fn follower_is_synced_once_it_has_the_leaders_version() {
         .await
         .unwrap();
     let s = follower.state.read().await;
-    assert!(s.synced);
+    assert!(s.last_synced.is_some());
     assert!(s.orchestrator.apps.contains_key("web"));
     drop(s);
 
@@ -4156,6 +4178,92 @@ async fn apps_are_listed_without_a_leader() {
     let moved = service.move_app(Request::new(request)).await;
     assert_eq!(moved.unwrap_err().code(), tonic::Code::Unavailable);
     shutdown_node(a);
+}
+
+#[tokio::test]
+async fn apps_of_lost_nodes_start_elsewhere() {
+    use mesh::undergrid::{App, CopyInfo, NodeCopies};
+    use std::{collections::HashMap, time::SystemTime};
+
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    wire_peers(&[&a, &b]).await;
+    let pool = ClientPool::new(test_token());
+    let states = [&a.state, &b.state];
+    run_raft_ticks(&states, &pool, Duration::from_millis(3000)).await;
+    let is_a = matches!(a.state.read().await.raft.role, raft::Role::Leader);
+    let (leader, other) = if is_a { (&a, &b) } else { (&b, &a) };
+    set_fake_resources(&leader.state).await;
+    let app = |id: &str, minutes| App {
+        id: id.to_string(),
+        node_id: "gone".to_string(),
+        running: id != "stopped",
+        auto_recover_minutes: minutes,
+        created_ms: 1,
+        ..Default::default()
+    };
+    let copy = |id: &str| CopyInfo {
+        app_id: id.to_string(),
+        created_ms: 1,
+        taken_ms: 5,
+        bytes: 1,
+    };
+    {
+        let mut s = leader.state.write().await;
+        for app in [
+            app("auto", Some(10)),
+            app("slow", Some(20)),
+            app("empty", Some(10)),
+            app("stopped", Some(10)),
+            app("manual", None),
+        ] {
+            s.orchestrator.apps.insert(app.id.clone(), app);
+        }
+        let copies = NodeCopies {
+            copies: ["auto", "slow", "stopped", "manual"].map(copy).to_vec(),
+            ..Default::default()
+        };
+        s.copies.term = s.raft.term;
+        s.copies.nodes.insert(other.node_id.clone(), copies);
+    }
+    let service = NodeAgentService::new(leader.state.clone(), pool.clone());
+    let mut gone = HashMap::new();
+    service.recover_lost_apps(&mut gone).await;
+    let text = leader.state.read().await.recoveries["auto"].clone();
+    assert_eq!(text, "starts on another node in 10 min");
+
+    let long_ago = Instant::now() - Duration::from_secs(601);
+    gone.insert("gone".to_string(), long_ago);
+    let ticks = run_raft_ticks(&states, &pool, Duration::from_millis(2000));
+    tokio::join!(service.recover_lost_apps(&mut gone), ticks);
+    {
+        let s = leader.state.read().await;
+        assert_eq!(s.orchestrator.apps["auto"].node_id, other.node_id);
+        assert!(s.orchestrator.apps["auto"].restore.is_some());
+        for id in ["slow", "empty", "stopped", "manual"] {
+            assert_eq!(s.orchestrator.apps[id].node_id, "gone", "{}", id);
+        }
+        let mut waiting: Vec<_> = s.recoveries.keys().collect();
+        waiting.sort();
+        assert_eq!(waiting, ["empty", "slow"]);
+        assert!(s.recoveries["empty"].contains("has a copy"));
+    }
+
+    // A node stops these apps before the others start them
+    let mut s = other.state.write().await;
+    assert!(!s.is_cut_off(&app("auto", Some(3))));
+    s.last_synced = Some(SystemTime::now() - Duration::from_secs(130));
+    assert!(!s.is_cut_off(&app("auto", Some(3))), "Only two nodes");
+    s.raft.add_peer(make_peer("C", 1));
+    assert!(s.is_cut_off(&app("auto", Some(3))));
+    assert!(!s.is_cut_off(&app("auto", Some(4))));
+    assert!(!s.is_cut_off(&app("auto", None)));
+    s.last_synced = None;
+    assert!(s.is_cut_off(&app("auto", Some(1000))));
+    drop(s);
+
+    shutdown_node(a);
+    shutdown_node(b);
 }
 
 #[tokio::test]

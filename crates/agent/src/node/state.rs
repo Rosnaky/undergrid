@@ -3,6 +3,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use mesh::undergrid::{
@@ -45,9 +46,10 @@ pub struct NodeState {
     pub changed_apps: HashSet<String>, // got new files, maybe while they were stopped
     pub moving_apps: HashSet<String>,  // being moved away from a node they fail on
     pub refused_moves: HashMap<(String, String), std::time::Instant>, // app_id and node_id
-    pub synced: bool,                  // has the leader's jobs and apps
+    pub last_synced: Option<SystemTime>, // last contact with a majority, with the same jobs and apps
+    pub recoveries: HashMap<String, String>, // app_id -> when it starts on another node
     pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
-    pub replicating: HashSet<String>,  // node_ids being updated
+    pub replicating: HashSet<String>,    // node_ids being updated
     cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
@@ -117,7 +119,8 @@ impl NodeState {
             changed_apps: HashSet::new(),
             moving_apps: HashSet::new(),
             refused_moves: HashMap::new(),
-            synced: false,
+            last_synced: None,
+            recoveries: HashMap::new(),
             replicated: HashMap::new(),
             replicating: HashSet::new(),
             cluster_id: None,
@@ -191,6 +194,18 @@ impl NodeState {
         }
         let peer = self.raft.peers.iter().find(|p| p.node_id == node_id)?;
         Some((peer.hostname.clone(), peer.addr()))
+    }
+
+    /// Whether the other nodes may soon start this app, since they do not reach this one
+    pub fn is_cut_off(&self, app: &App) -> bool {
+        let Some(minutes) = app.auto_recover_minutes else {
+            return false;
+        };
+        // One minute to stop the app
+        let limit = Duration::from_secs(60 * u64::from(minutes.saturating_sub(1)));
+        // Two nodes cannot tell which of them is cut off. Unlike Instant, this counts sleep
+        self.raft.peers.len() > 1
+            && (self.last_synced).is_none_or(|t| t.elapsed().is_ok_and(|e| e >= limit))
     }
 
     /// ID of the node with this hostname or ID

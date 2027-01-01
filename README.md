@@ -138,7 +138,7 @@ undergrid --node http://<NODE_IP>:7070 app status
 undergrid --node http://<NODE_IP>:7070 app logs <app> [service]
 ```
 
-Deploy again to update an app. This also pulls new images. `app stop` and `app start` keep everything in place. An app also stays on its node when that node goes offline, until you [recover it](#copies-of-apps).
+Deploy again to update an app. This also pulls new images. `app stop` and `app start` keep everything in place. An app also stays on its node when that node goes offline, until you [recover it](#copies-of-apps) or [Undergrid does](#recovering-automatically).
 
 A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
 
@@ -215,6 +215,15 @@ undergrid --node http://<NODE_IP>:7070 app recover <app> --to <hostname>
 ```
 Without `--to`, a node that already has the copy is preferred. In the window, use "Move to" of the app, as for any other move. With 2 nodes this also removes the old one from the cluster, since nothing can change otherwise. If the old machine comes back, it stops the app but keeps its old volumes until you delete them with `docker volume rm`.
 
+#### Recovering automatically
+Add this to `undergrid.toml` and deploy the app again, then it starts from its newest copy on another node once its node is gone for 10 minutes
+```toml
+auto_recover_minutes = 10
+```
+The minimum is 3. Changes since the copy are lost, so choose more than a reboot takes. `app status` shows when it starts, or why it cannot.
+
+So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. This needs at least 3 nodes, and all of them have to run a version that knows the setting.
+
 If a node cannot bring the data back, for example because of such old volumes, `app status` says why. Pick another node with `app move`.
 
 `app remove` makes a last copy and deletes the volumes. With `--keep-volumes` they stay on the node instead. It asks first, `--yes` skips the question. Start a removed app again with its old settings and data, or with new settings from a folder
@@ -273,7 +282,7 @@ undergrid --node http://<NODE_IP>:7070 status <job_id>
 ```
 
 ## When a machine fails
-A task whose node disappears is started again on another node, so tasks should be safe to run twice. An app waits until its node is back, or until you [recover it](#copies-of-apps) from a copy.
+A task whose node disappears is started again on another node, so tasks should be safe to run twice. An app waits until its node is back, or until it is [recovered](#copies-of-apps) from a copy.
 
 The cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes none. Nodes remember each other after a restart. If a machine is gone for good, tell one of the others
 ```

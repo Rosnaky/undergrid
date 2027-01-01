@@ -1,6 +1,6 @@
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use mesh::undergrid::{App, AppendEntriesRequest, MoveAppRequest};
@@ -162,9 +162,11 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
             }));
         }
 
+        let mut reached = 1;
         for handle in heartbeat_futures {
             match handle.await {
                 Ok((_, Ok(resp))) => {
+                    reached += usize::from(resp.success);
                     let mut s = state.write().await;
                     if let Some(version) = resp.data_version {
                         s.replicated.insert(resp.node_id.clone(), version.into());
@@ -178,6 +180,13 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
                 Err(e) => {
                     tracing::warn!("AppendEntries task panicked: {}", e);
                 }
+            }
+        }
+
+        {
+            let mut s = state.write().await;
+            if matches!(s.raft.role, Role::Leader) && reached >= s.raft.quorum() {
+                s.last_synced = Some(SystemTime::now());
             }
         }
 

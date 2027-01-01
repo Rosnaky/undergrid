@@ -593,6 +593,59 @@ impl NodeAgentService {
         })
     }
 
+    pub async fn run_recoveries(self) {
+        let mut gone = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            self.recover_lost_apps(&mut gone).await;
+        }
+    }
+
+    /// Start apps on another node if theirs is `gone` for too long. A new leader starts to count
+    /// again, so the old node had enough time to stop them
+    pub async fn recover_lost_apps(&self, gone: &mut HashMap<String, Instant>) {
+        let lost: Vec<App> = {
+            let s = self.state.read().await;
+            let apps = s.orchestrator.apps.values();
+            let lost = apps.filter(|a| {
+                matches!(s.raft.role, Role::Leader)
+                    && a.running
+                    && a.auto_recover_minutes.is_some()
+                    && !a.node_id.is_empty()
+                    && s.hostname_and_addr(&a.node_id).is_none()
+            });
+            lost.cloned().collect()
+        };
+        gone.retain(|id, _| lost.iter().any(|a| a.node_id == *id));
+
+        let mut recoveries = HashMap::new();
+        for app in lost {
+            let since = gone.entry(app.node_id).or_insert_with(Instant::now);
+            let minutes = u64::from(app.auto_recover_minutes.unwrap_or_default());
+            let left = Duration::from_secs(60 * minutes).saturating_sub(since.elapsed());
+            if !left.is_zero() {
+                let minutes = left.as_secs().div_ceil(60);
+                recoveries.insert(app.id, format!("starts on another node in {} min", minutes));
+                continue;
+            }
+            let request = RestoreAppRequest {
+                app_id: app.id.clone(),
+                ..Default::default()
+            };
+            let error = match self.bring_back(request).await {
+                Ok(response) => response.into_inner().error,
+                Err(e) => message(e),
+            };
+            if error.is_empty() {
+                tracing::warn!(app = %app.id, "Node is gone, app starts on another one");
+            } else {
+                let error = format!("cannot start on another node: {}", error);
+                recoveries.insert(app.id, error);
+            }
+        }
+        self.state.write().await.recoveries = recoveries;
+    }
+
     /// Start a removed app, or one whose node is gone, from its newest copy
     pub(super) async fn bring_back(
         &self,

@@ -148,6 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(service.clone().run_spare_cleanup());
     tokio::spawn(service.clone().run_copies());
     tokio::spawn(service.clone().run_restores());
+    tokio::spawn(service.clone().run_recoveries());
     let grpc_handle = tokio::spawn(
         tonic::transport::Server::builder()
             .http2_keepalive_interval(Some(std::time::Duration::from_secs(10)))

@@ -252,6 +252,8 @@ impl Orchestrator {
             "The app ID can only have lowercase letters, digits and dashes"
         } else if app.cpu_cores.is_nan() || app.cpu_cores <= 0.0 || app.memory_bytes == 0 {
             "cpu_cores and memory_bytes must be above 0"
+        } else if app.auto_recover_minutes.is_some_and(|m| m < 3) {
+            "auto_recover_minutes must be at least 3"
         } else if app.bundle.len() > MAX_BUNDLE_BYTES {
             "The files of an app must be smaller than 1 MiB"
         } else {

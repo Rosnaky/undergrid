@@ -281,9 +281,9 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             );
         }
 
-        let (root, port, wanted, saved) = {
+        let (root, port, wanted, saved, cut_off) = {
             let s = state.read().await;
-            let ready = s.synced
+            let ready = s.last_synced.is_some()
                 || matches!(s.raft.role, Role::Leader)
                 || s.uptime_secs() > SYNC_TIMEOUT_SECS;
             let version = Some(s.raft.data_version);
@@ -304,18 +304,24 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 .map(|app| (app.id.clone(), app.clone()))
                 .collect();
             let saved = (!is_saved).then(|| s.saved_apps.clone());
-            (s.apps_dir(), s.port, wanted, saved)
+            let cut_off = wanted.values().filter(|app| s.is_cut_off(app));
+            let cut_off: HashSet<String> = cut_off.map(|app| app.id.clone()).collect();
+            (s.apps_dir(), s.port, wanted, saved, cut_off)
         };
 
         let mut ids: HashSet<String> = local_apps(&root).into_iter().collect();
         ids.extend(wanted.keys().cloned());
         for id in ids {
-            let app = wanted.get(&id).cloned();
+            let mut app = wanted.get(&id).cloned();
             // Otherwise a crash could bring back an app whose data is already deleted
             if let Some(saved) = &saved
                 && !app.as_ref().is_some_and(|a| saved.contains(a))
             {
                 continue;
+            }
+            let is_cut_off = cut_off.contains(&id);
+            if let Some(app) = app.as_mut().filter(|_| is_cut_off) {
+                app.running = false;
             }
             let deployment = app.as_ref().map(deployment).unwrap_or_default();
             let waiting = retries
@@ -324,7 +330,7 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             if app.as_ref().is_none_or(|a| !a.running) {
                 troubles.remove(&id);
             }
-            if waiting || busy.contains(&id) {
+            if waiting && !is_cut_off || busy.contains(&id) {
                 continue;
             }
             // Its data is being copied

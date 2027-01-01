@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use mesh::undergrid::{
@@ -120,6 +120,11 @@ impl NodeAgentService {
             .values()
             .map(|app| {
                 let (hostname, address) = s.hostname_and_addr(&app.node_id).unzip();
+                let recovery = if app.node_id == s.raft.node_id && s.is_cut_off(app) {
+                    "stopped until this node reaches the others, or it could run twice".to_string()
+                } else {
+                    s.recoveries.get(&app.id).cloned().unwrap_or_default()
+                };
                 let online = hostname.is_some() && !offline.contains(&app.node_id);
                 AppStatus {
                     app: Some(App {
@@ -136,6 +141,7 @@ impl NodeAgentService {
                         .filter(|r| r.node_id == app.node_id)
                         .cloned(),
                     address: address.filter(|_| online).unwrap_or_default(),
+                    recovery,
                 }
             })
             .collect();
@@ -384,7 +390,7 @@ impl NodeAgent for NodeAgentService {
                 .data_version
                 .is_some_and(|v| state.raft.data_version >= v.into())
             {
-                state.synced = true;
+                state.last_synced = Some(SystemTime::now());
             }
             if !req.members.is_empty() {
                 state
@@ -444,7 +450,9 @@ impl NodeAgent for NodeAgentService {
             state.orchestrator.restore(jobs, apps);
             state.raft.data_version = version;
         }
-        state.synced |= from_leader && state.raft.data_version >= version;
+        if from_leader && state.raft.data_version >= version {
+            state.last_synced = Some(SystemTime::now());
+        }
         drop(state);
         save(&self.state).await.map_err(save_failed)?;
 
