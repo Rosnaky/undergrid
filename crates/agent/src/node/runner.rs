@@ -22,6 +22,9 @@ use crate::{
 /// Wait before asking a node again that could not take an app, since each try can stop it
 const REFUSED_MOVE_DELAY: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// Wait before asking a busy node again. Longer than its check of the apps, which needs the same lock
+const BUSY_MOVE_DELAY: Duration = Duration::from_secs(15);
+
 const REPLICATE_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
@@ -272,12 +275,16 @@ fn reschedule_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, pool: &Cli
                 Ok(mut node) => node.move_app(request).await,
                 Err(e) => Err(Status::unavailable(e.to_string())),
             };
+            let is_busy = (result.as_ref()).is_err_and(|e| e.code() == Code::Aborted);
+            if is_busy {
+                tokio::time::sleep(BUSY_MOVE_DELAY).await;
+            }
             let mut s = state.write().await;
             s.moving_apps.remove(&app.id);
             if let Err(e) = result {
                 let current = s.orchestrator.apps.get(&app.id).map(deployment);
                 // It was busy or changed, which is no reason to wait for long
-                if e.code() != Code::Aborted && current == Some(deployment(&app)) {
+                if !is_busy && current == Some(deployment(&app)) {
                     tracing::warn!(app = %app.id, "Could not move app: {}", e);
                     let reason = (Instant::now(), e.message().to_string());
                     s.refused_moves.insert((app.id, target), reason);
