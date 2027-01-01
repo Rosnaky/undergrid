@@ -3939,6 +3939,13 @@ volumes: {data: {}}
         ..remove.clone()
     };
     client.remove_app(keep.clone()).await.unwrap();
+    for node in &nodes {
+        let s = node.state.read().await;
+        if matches!(s.raft.role, raft::Role::Leader) {
+            let reported = &s.copies.nodes[&nodes[new].node_id];
+            assert_eq!(reported.older_data, ["test"]);
+        }
+    }
     let known = client.get_apps(GetAppsRequest {}).await.unwrap();
     let copy = copies(known.into_inner().copies).remove(0);
     let restore = RestoreAppRequest {

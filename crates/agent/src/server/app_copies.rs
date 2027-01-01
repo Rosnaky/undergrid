@@ -593,18 +593,23 @@ impl NodeAgentService {
             return Err(failed(e));
         }
         self.state.write().await.app_reports.remove(&app.id);
-        if keep_volumes {
-            return Ok(());
-        }
         // Until this node knows, it would start the app again without its data
         let start = Instant::now();
         while (self.find_app(&app.id).await).is_ok_and(|a| a.created_ms == app.created_ms) {
             if start.elapsed() > REMOVE_TIMEOUT {
+                if keep_volumes {
+                    return Ok(());
+                }
                 return Err(failed(
                     "The app is removed, but its volumes are still there",
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if keep_volumes {
+            // The app should not come back here, even right after this
+            let _ = self.ask_for_order(None).await;
+            return Ok(());
         }
         // After a crash it would do the same
         save(&self.state).await.map_err(save_failed)?;
