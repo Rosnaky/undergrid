@@ -4472,7 +4472,7 @@ async fn last_node_of_two_takes_over_the_apps() {
     assert!(problem("empty").await.contains("has a copy"));
     let copies = a.state.read().await.copies_dir();
     std::fs::create_dir_all(&copies).unwrap();
-    for id in ["web", "with-old-data"] {
+    for id in ["web", "with-old-data", "removed"] {
         let copy = CopyInfo {
             app_id: id.to_string(),
             created_ms: 1,
@@ -4480,9 +4480,11 @@ async fn last_node_of_two_takes_over_the_apps() {
             bytes: 1,
         };
         std::fs::write(agent::apps::copies::path(&copies, &copy), "x").unwrap();
-        add(id).await;
+        if id != "removed" {
+            add(id).await;
+        }
     }
-    let volume = create_volume(a.port, "with-old-data");
+    let volumes = ["with-old-data", "removed"].map(|id| create_volume(a.port, id));
     service.recover_lost_apps(&mut gone).await;
     assert!(problem("web").await.contains("still running"));
     assert!(problem("with-old-data").await.contains("older data"));
@@ -4505,11 +4507,13 @@ async fn last_node_of_two_takes_over_the_apps() {
     }
 
     service.share_copies().await;
-    let reported = a.state.read().await.copies.nodes["A"].older_data.clone();
-    assert_eq!(reported, ["with-old-data"]);
+    let mut reported = a.state.read().await.copies.nodes["A"].older_data.clone();
+    reported.sort();
+    assert_eq!(reported, ["removed", "with-old-data"]);
 
     let mut docker = std::process::Command::new("docker");
-    docker.args(["volume", "rm", &volume]).output().unwrap();
+    docker.args(["volume", "rm"]).args(&volumes);
+    docker.output().unwrap();
 
     // Without mDNS and Tailscale
     let b = start_node("B", port).await;

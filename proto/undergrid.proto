@@ -462,7 +462,8 @@ message NodeCopies {
     map<string, string> errors = 3;
     // On the disk, without the part that is left free for the apps
     uint64 free_bytes = 4;
-    // IDs of apps on other nodes that cannot come to this one, since it still has old volumes
+    // IDs of removed apps and apps on other nodes that cannot come to this one,
+    // since it still has old volumes
     repeated string older_data = 5;
 }
 

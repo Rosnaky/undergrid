@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     time::{Duration, Instant},
 };
@@ -300,11 +300,15 @@ impl NodeAgentService {
     }
 
     async fn own_copies(&self) -> NodeCopies {
+        let copies = self.list_own_copies().await;
         let (dir, limit_bytes, errors, others, apps_dir, port) = {
             let s = self.state.read().await;
-            let others = s.orchestrator.apps.values();
-            let others = others.filter(|a| a.node_id != s.raft.node_id);
-            let others: Vec<String> = others.map(|a| a.id.clone()).collect();
+            let apps = &s.orchestrator.apps;
+            // Removed apps can come back too
+            let mut others: HashSet<_> = copies.into_iter().map(|c| c.app_id).collect();
+            others.extend(apps.keys().cloned());
+            others.retain(|id| apps.get(id).is_none_or(|a| a.node_id != s.raft.node_id));
+            let others = others.into_iter().collect();
             (
                 s.copies_dir(),
                 s.copy_limit,
