@@ -26,8 +26,8 @@ use crate::{
     system::SystemSnapshot,
 };
 
-/// Longer than it takes to handle the messages that were left from before a sleep
-const WAKE_DELAY: Duration = Duration::from_secs(2);
+/// Longer than QUORUM_TIMEOUT_MS and than handling the messages from before a sleep
+const WAKE_DELAY: Duration = Duration::from_secs(4);
 
 fn today() -> u64 {
     now_ms() / (24 * 60 * 60 * 1000)
@@ -249,12 +249,20 @@ impl NodeState {
         }
     }
 
-    /// Whether this leader had contact with a node just now
-    pub fn is_reachable(&self, node_id: &str) -> bool {
+    /// Whether the node of an app can still hear that it has to stop the app earlier
+    pub fn can_set_recovery(&self, app: &App) -> bool {
+        let Some(old) = self.orchestrator.apps.get(&app.id) else {
+            return true;
+        };
+        let is_earlier = app
+            .auto_recover_minutes
+            .is_some_and(|new| old.auto_recover_minutes.is_none_or(|old| new < old));
         let timeout = Duration::from_millis(QUORUM_TIMEOUT_MS);
         let mut peers = self.raft.peers.iter();
-        node_id == self.raft.node_id
-            || peers.any(|p| p.node_id == node_id && p.last_seen.elapsed() < timeout)
+        !is_earlier
+            || old.node_id.is_empty()
+            || old.node_id == self.raft.node_id
+            || peers.any(|p| p.node_id == old.node_id && p.last_seen.elapsed() < timeout)
     }
 
     /// ID of the node with this hostname or ID

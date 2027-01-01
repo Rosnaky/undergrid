@@ -120,7 +120,8 @@ impl NodeAgentService {
             .values()
             .map(|app| {
                 let (hostname, address) = s.hostname_and_addr(&app.node_id).unzip();
-                let recovery = if app.node_id == s.raft.node_id && s.is_cut_off(app) {
+                let recovery = if app.running && app.node_id == s.raft.node_id && s.is_cut_off(app)
+                {
                     "stopped until this node reaches the others, or it could run twice".to_string()
                 } else {
                     s.recoveries.get(&app.id).cloned().unwrap_or_default()
@@ -887,26 +888,20 @@ impl NodeAgent for NodeAgentService {
         let app = req
             .app
             .ok_or_else(|| Status::invalid_argument("Missing app"))?;
-        {
-            let s = self.state.read().await;
-            let old = s.orchestrator.apps.get(&app.id);
-            if let Some(old) = old.filter(|a| !a.node_id.is_empty() && !s.is_reachable(&a.node_id))
-                && let Some(minutes) = app.auto_recover_minutes
-                && old.auto_recover_minutes.is_none_or(|old| minutes < old)
-            {
-                let error = "The node of this app is offline and would not stop it in time, \
-                             so auto_recover_minutes cannot be added or lowered. Move the app first";
-                return Ok(Response::new(ChangeAppResponse {
-                    accepted: false,
-                    error: error.to_string(),
-                }));
-            }
-        }
         let dir = self.state.read().await.apps_dir();
         if let Err(error) = apps::check(self.client_pool.token(), &dir, &app).await {
             return Ok(Response::new(ChangeAppResponse {
                 accepted: false,
                 error,
+            }));
+        }
+        if !self.state.read().await.can_set_recovery(&app) {
+            let error = "The node of this app is offline and would not stop it in time, so \
+                         auto_recover_minutes cannot be added or lowered. Recover the app on \
+                         another node first";
+            return Ok(Response::new(ChangeAppResponse {
+                accepted: false,
+                error: error.to_string(),
             }));
         }
         self.change_apps(|o| match req.replaces.as_str() {

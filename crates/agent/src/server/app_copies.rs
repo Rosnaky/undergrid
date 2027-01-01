@@ -191,6 +191,7 @@ impl NodeAgentService {
         };
         let part = dir.join(format!("{}.own.part", app.id));
         let taken_ms = now_ms();
+        let was_running = data.is_running().await?;
 
         // Like a power cut for the copy, databases can recover from that
         let written = match data.pause().await {
@@ -215,10 +216,13 @@ impl NodeAgentService {
             }
             Err(e) => Err(e),
         };
+        // A node that is cut off stops its apps, which changes files during the copy
+        let stopped = data.is_running().await.map(|r| was_running && !r);
         let resumed = data.unpause().await;
 
-        let result = match (written, resumed) {
-            (Ok(bytes), Ok(())) => {
+        let result = match (written, resumed, stopped) {
+            (Ok(_), Ok(()), Ok(true)) => Err("The app was stopped during the copy".to_string()),
+            (Ok(bytes), Ok(()), Ok(false)) => {
                 let copy = CopyInfo {
                     app_id: app.id.clone(),
                     created_ms: app.created_ms,
@@ -227,7 +231,7 @@ impl NodeAgentService {
                 };
                 self.keep_copy(&part, copy).await
             }
-            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => Err(e),
         };
         let _ = fs::remove_file(part);
         result

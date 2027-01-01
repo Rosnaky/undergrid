@@ -4192,9 +4192,7 @@ async fn apps_are_listed_without_a_leader() {
 
 #[tokio::test]
 async fn apps_of_lost_nodes_start_elsewhere() {
-    use mesh::undergrid::{
-        App, CopyInfo, DeployAppRequest, NodeCopies, node_agent_server::NodeAgent,
-    };
+    use mesh::undergrid::{App, CopyInfo, NodeCopies};
     use std::{collections::HashMap, time::SystemTime};
 
     let a = start_node("A", allocate_port()).await;
@@ -4262,13 +4260,13 @@ async fn apps_of_lost_nodes_start_elsewhere() {
     }
 
     // The old node would not know a new setting
-    let request = DeployAppRequest {
-        app: Some(app("slow", Some(5))),
-        ..Default::default()
-    };
-    let refused = service.deploy_app(tonic::Request::new(request)).await;
-    let error = refused.unwrap().into_inner().error;
-    assert!(error.contains("offline"), "{}", error);
+    {
+        let s = leader.state.read().await;
+        assert!(!s.can_set_recovery(&app("slow", Some(5))));
+        assert!(s.can_set_recovery(&app("slow", Some(1000))));
+        assert!(s.can_set_recovery(&app("slow", None)));
+        assert!(s.can_set_recovery(&app("new", Some(5))));
+    }
 
     // A node stops these apps before the others start them
     let mut s = other.state.write().await;
@@ -4292,7 +4290,7 @@ async fn apps_of_lost_nodes_start_elsewhere() {
     s.last_synced = Some((clock - secs(130), now));
     s.record_contact();
     assert!(s.is_cut_off(&auto));
-    sleep(Duration::from_millis(2100)).await;
+    sleep(Duration::from_millis(4100)).await;
     s.record_contact();
     assert!(!s.is_cut_off(&auto));
     // After a restart
@@ -4304,6 +4302,7 @@ async fn apps_of_lost_nodes_start_elsewhere() {
 
     // Only contact with the majority counts
     leader.state.write().await.last_synced = None;
+    backdate_peer_last_seen(&leader.state, &other.node_id, Duration::ZERO).await;
     agent::node::runner::handle_raft_tick(&leader.state, &pool).await;
     assert!(leader.state.read().await.last_synced.is_some());
     {
@@ -4312,6 +4311,9 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         s.raft.add_peer(make_peer("D", 1));
         s.last_synced = None;
     }
+    for id in ["C", "D"] {
+        backdate_peer_last_seen(&leader.state, id, Duration::from_secs(5)).await;
+    }
     agent::node::runner::handle_raft_tick(&leader.state, &pool).await;
     assert!(leader.state.read().await.last_synced.is_none());
 
@@ -4319,6 +4321,7 @@ async fn apps_of_lost_nodes_start_elsewhere() {
     let port = other.port;
     let mut s = other.state.write().await;
     s.load(&dir).unwrap();
+    s.raft.add_peer(make_peer("C", 1));
     s.record_contact();
     drop(s);
     agent::node::state::save(&other.state).await.unwrap();
