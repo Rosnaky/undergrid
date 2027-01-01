@@ -144,9 +144,10 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
             let members: Vec<_> = cluster.nodes.iter().collect();
             // Checked before the old node is removed
             if let Some(to) = &to
-                && !members
-                    .iter()
-                    .any(|n| n.hostname == *to || n.node_id == *to)
+                && !members.iter().any(|n| {
+                    let is_old = (status.app.as_ref()).is_some_and(|a| a.node_id == n.node_id);
+                    !is_old && (n.hostname == *to || n.node_id == *to)
+                })
             {
                 return Err(format!("No node {} is online", to).into());
             }

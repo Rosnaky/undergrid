@@ -4091,6 +4091,47 @@ async fn old_copies_do_not_replace_newer_ones() {
 }
 
 #[tokio::test]
+async fn apps_are_listed_without_a_leader() {
+    use mesh::undergrid::{App, GetAppsRequest, node_agent_server::NodeAgent};
+    use tonic::Request;
+
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    wire_peers(&[&a, &b]).await;
+    let mut s = a.state.write().await;
+    for id in ["a", "b"] {
+        let app = App {
+            id: id.to_string(),
+            node_id: id.to_uppercase(),
+            ..Default::default()
+        };
+        s.orchestrator.apps.insert(app.id.clone(), app);
+    }
+    let error = ("other".to_string(), "error".to_string());
+    s.copy_errors.extend([error]);
+    drop(s);
+    let service = NodeAgentService::new(a.state.clone(), ClientPool::new(test_token()));
+    let online = async || {
+        let known = service.get_apps(Request::new(GetAppsRequest {})).await;
+        let apps = known.unwrap().into_inner().apps;
+        let online = apps.into_iter().filter(|s| s.online);
+        let mut ids: Vec<_> = online.map(|s| s.app.unwrap().id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(online().await, ["a", "b"]);
+    shutdown_node(b);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(online().await, ["a"]);
+
+    // Copies need the leader
+    let mut attempts = Default::default();
+    service.copy_own_apps(&mut attempts, Duration::ZERO).await;
+    assert_eq!(a.state.read().await.copy_errors.len(), 1);
+    shutdown_node(a);
+}
+
+#[tokio::test]
 async fn app_that_waits_for_its_copy_can_be_moved() {
     use mesh::undergrid::{App, MoveAppRequest, Restore, node_agent_server::NodeAgent};
     use tonic::Request;

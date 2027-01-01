@@ -103,6 +103,50 @@ impl NodeAgentService {
             .map_err(|e| Status::internal(e.to_string()))
     }
 
+    /// The apps as the leader knows them
+    pub(super) async fn leader_apps(&self) -> Result<GetAppsResponse, Status> {
+        match self.leader().await? {
+            Some(mut leader) => Ok(leader.get_apps(GetAppsRequest {}).await?.into_inner()),
+            None => Ok(self.list_apps(&HashSet::new()).await),
+        }
+    }
+
+    async fn list_apps(&self, offline: &HashSet<String>) -> GetAppsResponse {
+        let own_copies = self.list_own_copies().await;
+        let s = self.state.read().await;
+        let apps = s
+            .orchestrator
+            .apps
+            .values()
+            .map(|app| {
+                let (hostname, address) = s.hostname_and_addr(&app.node_id).unzip();
+                let online = hostname.is_some() && !offline.contains(&app.node_id);
+                AppStatus {
+                    app: Some(App {
+                        bundle: vec![],
+                        ..app.clone()
+                    }),
+                    online,
+                    hostname: hostname
+                        .or_else(|| Some(app.hostname.clone()).filter(|h| !h.is_empty()))
+                        .unwrap_or_else(|| app.node_id.clone()),
+                    report: s
+                        .app_reports
+                        .get(&app.id)
+                        .filter(|r| r.node_id == app.node_id)
+                        .cloned(),
+                    address: address.filter(|_| online).unwrap_or_default(),
+                }
+            })
+            .collect();
+        let errors = s.copies.nodes.values().flat_map(|n| n.errors.clone());
+        GetAppsResponse {
+            apps,
+            copies: s.copy_sources(own_copies),
+            copy_errors: errors.collect(),
+        }
+    }
+
     async fn offline_peers(&self) -> HashSet<String> {
         let peers = self.state.read().await.raft.peers.clone();
         let pings: Vec<_> = peers
@@ -863,48 +907,16 @@ impl NodeAgent for NodeAgentService {
 
     async fn get_apps(
         &self,
-        request: Request<GetAppsRequest>,
+        _request: Request<GetAppsRequest>,
     ) -> Result<Response<GetAppsResponse>, Status> {
-        let offline = match self.leader().await {
-            Ok(Some(mut leader)) => return leader.get_apps(request.into_inner()).await,
-            Ok(None) => HashSet::new(),
+        let apps = match self.leader_apps().await {
             // Without a leader this node tells what it knows
-            Err(e) if e.code() == Code::Unavailable => self.offline_peers().await,
-            Err(e) => return Err(e),
+            Err(e) if e.code() == Code::Unavailable => {
+                self.list_apps(&self.offline_peers().await).await
+            }
+            result => result?,
         };
-        let own_copies = self.list_own_copies().await;
-        let s = self.state.read().await;
-        let apps = s
-            .orchestrator
-            .apps
-            .values()
-            .map(|app| {
-                let (hostname, address) = s.hostname_and_addr(&app.node_id).unzip();
-                let online = hostname.is_some() && !offline.contains(&app.node_id);
-                AppStatus {
-                    app: Some(App {
-                        bundle: vec![],
-                        ..app.clone()
-                    }),
-                    online,
-                    hostname: hostname
-                        .or_else(|| Some(app.hostname.clone()).filter(|h| !h.is_empty()))
-                        .unwrap_or_else(|| app.node_id.clone()),
-                    report: s
-                        .app_reports
-                        .get(&app.id)
-                        .filter(|r| r.node_id == app.node_id)
-                        .cloned(),
-                    address: address.filter(|_| online).unwrap_or_default(),
-                }
-            })
-            .collect();
-        let errors = s.copies.nodes.values().flat_map(|n| n.errors.clone());
-        Ok(Response::new(GetAppsResponse {
-            apps,
-            copies: s.copy_sources(own_copies),
-            copy_errors: errors.collect(),
-        }))
+        Ok(Response::new(apps))
     }
 
     async fn get_app_logs(

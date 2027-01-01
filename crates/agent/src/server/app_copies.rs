@@ -7,10 +7,9 @@ use std::{
 use mesh::{
     transfer::{next_part, send_part},
     undergrid::{
-        App, AppAction, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource, GetAppsRequest,
-        NextCopyRequest, NextCopyResponse, NodeCopies, RemoveAppRequest, Restore,
-        RestoreAppRequest, VolumeData, next_copy_response::Order, node_agent_server::NodeAgent,
-        volume_data::Part,
+        App, AppAction, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource, NextCopyRequest,
+        NextCopyResponse, NodeCopies, RemoveAppRequest, Restore, RestoreAppRequest, VolumeData,
+        next_copy_response::Order, node_agent_server::NodeAgent, volume_data::Part,
     },
 };
 use raft::Role;
@@ -101,10 +100,10 @@ impl NodeAgentService {
     /// Copy the apps of this node that have no recent copy
     pub async fn copy_own_apps(&self, attempts: &mut Attempts, interval: Duration) {
         // After a restart this node may not know yet that an app was recovered elsewhere
-        let Ok(response) = self.get_apps(Request::new(GetAppsRequest {})).await else {
+        let Ok(known) = self.leader_apps().await else {
             return;
         };
-        let known = response.into_inner().apps;
+        let known = known.apps;
         let (own_apps, dir) = {
             let s = self.state.read().await;
             let is_own = |app: &App| app.node_id == s.raft.node_id;
@@ -345,8 +344,7 @@ impl NodeAgentService {
                 return Err("The space for copies is used up".to_string());
             }
             // The copies could have been deleted during the download
-            let response = self.get_apps(Request::new(GetAppsRequest {})).await;
-            let known = response.map_err(message)?.into_inner();
+            let known = self.leader_apps().await.map_err(message)?;
             let is_live = (known.apps.iter().filter_map(|s| s.app.as_ref()))
                 .any(|a| (&a.id, a.created_ms) == (&copy.app_id, copy.created_ms));
             let mut others = known.copies.iter().filter_map(|s| s.copy.as_ref());
@@ -496,8 +494,7 @@ impl NodeAgentService {
     /// Newest copy of an app, without a source if it is on this node
     pub(super) async fn newest_copy(&self, app: &App) -> Option<(CopyInfo, Option<CopySource>)> {
         let own = self.list_own_copies().await;
-        let known = self.get_apps(Request::new(GetAppsRequest {})).await;
-        let known = known.map_or(vec![], |r| r.into_inner().copies);
+        let known = self.leader_apps().await.map_or(vec![], |k| k.copies);
         known
             .into_iter()
             .filter_map(|s| Some((s.copy.clone()?, Some(s))))
