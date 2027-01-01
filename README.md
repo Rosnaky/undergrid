@@ -64,7 +64,7 @@ Open an app to look inside of it on whichever machine it runs
 
 The folder you deployed from does not change, so use "Save to folder" after you changed the settings. If something went wrong with the data, the way back is the last [copy](#copies-of-apps).
 
-Windows warns about the program the first time, since it is not signed. On Linux, "Browse..." needs a desktop with file dialogs, like GNOME or KDE. You can always type the path.
+Windows warns about the program the first time, since it is not signed. On Linux without a full desktop, and on WSL, install `zenity` for "Browse...", or type the path.
 
 On WSL, resizing the window can close the program with `Broken pipe`. Start it without Wayland instead
 ```
