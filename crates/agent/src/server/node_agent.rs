@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -29,7 +29,7 @@ use runtime::{
 };
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::{
     apps,
@@ -84,7 +84,7 @@ impl NodeAgentService {
     }
 
     /// Client for the leader, or None if this node leads
-    async fn leader(&self) -> Result<Option<Client>, Status> {
+    pub(super) async fn leader(&self) -> Result<Option<Client>, Status> {
         let addr = {
             let s = self.state.read().await;
             if matches!(s.raft.role, Role::Leader) {
@@ -101,6 +101,72 @@ impl NodeAgentService {
             .await
             .map(Some)
             .map_err(|e| Status::internal(e.to_string()))
+    }
+
+    /// The apps as the leader knows them
+    pub(super) async fn leader_apps(&self) -> Result<GetAppsResponse, Status> {
+        match self.leader().await? {
+            Some(mut leader) => Ok(leader.get_apps(GetAppsRequest {}).await?.into_inner()),
+            None => Ok(self.list_apps(&HashSet::new()).await),
+        }
+    }
+
+    async fn list_apps(&self, offline: &HashSet<String>) -> GetAppsResponse {
+        let own_copies = self.list_own_copies().await;
+        let s = self.state.read().await;
+        let apps = s
+            .orchestrator
+            .apps
+            .values()
+            .map(|app| {
+                let (hostname, address) = s.hostname_and_addr(&app.node_id).unzip();
+                let online = hostname.is_some() && !offline.contains(&app.node_id);
+                AppStatus {
+                    app: Some(App {
+                        bundle: vec![],
+                        ..app.clone()
+                    }),
+                    online,
+                    hostname: hostname
+                        .or_else(|| Some(app.hostname.clone()).filter(|h| !h.is_empty()))
+                        .unwrap_or_else(|| app.node_id.clone()),
+                    report: s
+                        .app_reports
+                        .get(&app.id)
+                        .filter(|r| r.node_id == app.node_id)
+                        .cloned(),
+                    address: address.filter(|_| online).unwrap_or_default(),
+                }
+            })
+            .collect();
+        let is_current = s.copies.term == s.raft.term;
+        let nodes = s.copies.nodes.values().filter(|_| is_current);
+        let errors = nodes.flat_map(|n| n.errors.clone());
+        GetAppsResponse {
+            apps,
+            copies: s.copy_sources(own_copies),
+            copy_errors: errors.chain(s.copy_errors.clone()).collect(),
+        }
+    }
+
+    async fn offline_peers(&self) -> HashSet<String> {
+        let peers = self.state.read().await.raft.peers.clone();
+        let pings: Vec<_> = peers
+            .into_iter()
+            .map(|peer| {
+                let pool = self.client_pool.clone();
+                tokio::spawn(async move {
+                    let addr = peer.addr();
+                    let ping = tokio::time::timeout(LEADER_TIMEOUT, ping(&pool, &addr));
+                    (!matches!(ping.await, Ok(Ok(_)))).then_some(peer.node_id)
+                })
+            })
+            .collect();
+        let mut offline = HashSet::new();
+        for ping in pings {
+            offline.extend(ping.await.ok().flatten());
+        }
+        offline
     }
 
     /// Change the apps as the leader and wait until a majority knows
@@ -843,43 +909,16 @@ impl NodeAgent for NodeAgentService {
 
     async fn get_apps(
         &self,
-        request: Request<GetAppsRequest>,
+        _request: Request<GetAppsRequest>,
     ) -> Result<Response<GetAppsResponse>, Status> {
-        if let Some(mut leader) = self.leader().await? {
-            return leader.get_apps(request.into_inner()).await;
-        }
-        let own_copies = self.list_own_copies().await;
-        let s = self.state.read().await;
-        let apps = s
-            .orchestrator
-            .apps
-            .values()
-            .map(|app| {
-                let (hostname, address) = s.hostname_and_addr(&app.node_id).unzip();
-                AppStatus {
-                    app: Some(App {
-                        bundle: vec![],
-                        ..app.clone()
-                    }),
-                    online: hostname.is_some(),
-                    hostname: hostname
-                        .or_else(|| Some(app.hostname.clone()).filter(|h| !h.is_empty()))
-                        .unwrap_or_else(|| app.node_id.clone()),
-                    report: s
-                        .app_reports
-                        .get(&app.id)
-                        .filter(|r| r.node_id == app.node_id)
-                        .cloned(),
-                    address: address.unwrap_or_default(),
-                }
-            })
-            .collect();
-        let errors = s.copies.nodes.values().flat_map(|n| n.errors.clone());
-        Ok(Response::new(GetAppsResponse {
-            apps,
-            copies: s.copy_sources(own_copies),
-            copy_errors: errors.collect(),
-        }))
+        let apps = match self.leader_apps().await {
+            // Without a leader this node tells what it knows
+            Err(e) if e.code() == Code::Unavailable => {
+                self.list_apps(&self.offline_peers().await).await
+            }
+            result => result?,
+        };
+        Ok(Response::new(apps))
     }
 
     async fn get_app_logs(

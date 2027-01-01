@@ -3,9 +3,8 @@ use std::{convert::identity, time::Duration};
 use mesh::{
     transfer::{next_part, send_part},
     undergrid::{
-        App, AppStatus, AssignAppRequest, GetAppsRequest, MoveAppRequest, PullVolumeRequest,
-        ReceiveAppResponse, VolumeData, VolumeTarget, node_agent_server::NodeAgent,
-        volume_data::Part,
+        App, AppStatus, AssignAppRequest, MoveAppRequest, PullVolumeRequest, ReceiveAppResponse,
+        VolumeData, VolumeTarget, node_agent_server::NodeAgent, volume_data::Part,
     },
 };
 use tokio::sync::{
@@ -155,6 +154,8 @@ impl NodeAgentService {
     }
 
     pub(super) async fn move_app_away(&self, req: MoveAppRequest) -> Result<(), Status> {
+        // Nothing can change without a leader, so do not stop the app for it
+        self.leader().await?;
         let _lock = self.lock_app(&req.app_id).await?;
         let (app, data) = self.app_here(&req.app_id).await?;
         let dir = self.state.read().await.apps_dir();
@@ -169,19 +170,13 @@ impl NodeAgentService {
         }
         let (target_id, addr) = {
             let s = self.state.read().await;
-            if req.hostname == s.hostname || req.hostname == s.raft.node_id {
+            let target_id = s.find_node(&req.hostname).map_err(failed)?;
+            if target_id == s.raft.node_id {
                 return Err(failed("The app is already on this node"));
             }
-            let mut found = s
-                .raft
-                .peers
-                .iter()
-                .filter(|p| p.hostname == req.hostname || p.node_id == req.hostname);
-            match (found.next(), found.next()) {
-                (Some(peer), None) => (peer.node_id.clone(), peer.addr()),
-                (None, _) => return Err(failed(format!("No node {} is online", req.hostname))),
-                _ => return Err(failed("Several nodes have this name, use the node ID")),
-            }
+            let target = s.hostname_and_addr(&target_id);
+            let (_, addr) = target.ok_or_else(|| failed("The node is gone"))?;
+            (target_id, addr)
         };
         let assign = AssignAppRequest {
             app_id: app.id.clone(),
@@ -313,10 +308,10 @@ impl NodeAgentService {
         if spares.is_empty() {
             return;
         }
-        let Ok(response) = self.get_apps(Request::new(GetAppsRequest {})).await else {
+        let Ok(known) = self.leader_apps().await else {
             return;
         };
-        let apps = response.into_inner().apps;
+        let apps = known.apps;
         for id in spares {
             let Ok(_lock) = self.lock_app(&id).await else {
                 continue;

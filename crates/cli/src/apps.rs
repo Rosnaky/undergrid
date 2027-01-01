@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     convert::identity,
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use clap::ValueEnum;
@@ -13,8 +13,8 @@ use mesh::{
     undergrid::{
         App, AppAction, AppStatus, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource,
         DeployAppRequest, ForgetAppRequest, GetAppFilesRequest, GetAppsRequest, GetAppsResponse,
-        MoveAppRequest, PullVolumeRequest, RemoveAppRequest, RestoreAppRequest, VolumeTarget,
-        node_agent_client::NodeAgentClient, volume_data::Part,
+        MoveAppRequest, NodeInfo, PullVolumeRequest, RemoveAppRequest, RestoreAppRequest,
+        VolumeTarget, node_agent_client::NodeAgentClient, volume_data::Part,
     },
 };
 use serde::Deserialize;
@@ -25,8 +25,11 @@ use tonic::{Code, transport::Endpoint};
 use crate::{
     Client, Error,
     files::{self, BundledFile},
-    message,
+    message, nodes,
 };
+
+/// A node that is left alone has to become the leader first
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const COMPOSE_FILES: [&str; 4] = [
     "compose.yaml",
@@ -81,7 +84,13 @@ pub async fn deploy(
     }
     match (data, removed(known, &id)) {
         (Some(Data::Last), Some(copy)) => {
-            return restore(client, id, copy.created_ms, Some(app)).await;
+            let request = RestoreAppRequest {
+                app_id: id,
+                created_ms: copy.created_ms,
+                app: Some(app),
+                node: None,
+            };
+            return restore(client, request).await;
         }
         (Some(Data::Last), None) => return Err(format!("There is no copy of {}", id).into()),
         (None, Some(_)) if !is_live => {
@@ -141,7 +150,12 @@ pub async fn start(client: &mut Client, app: &str) -> Result<String, Error> {
     let known = get_apps(client).await?;
     match removed(&known, app) {
         Some(copy) if live(&known, app).is_none() => {
-            restore(client, copy.app_id, copy.created_ms, None).await
+            let request = RestoreAppRequest {
+                app_id: copy.app_id,
+                created_ms: copy.created_ms,
+                ..Default::default()
+            };
+            restore(client, request).await
         }
         _ => change(client, app, AppAction::Start, "started").await,
     }
@@ -197,8 +211,53 @@ pub fn recoverable(known: &GetAppsResponse, app: &str) -> Result<CopyInfo, Error
         .ok_or_else(|| "No online machine has a copy of this app".into())
 }
 
-pub async fn recover(client: &mut Client, app: &str) -> Result<String, Error> {
-    restore(client, app.to_string(), 0, None).await
+/// With 2 nodes nothing can change until the one that is gone is removed
+pub fn blocked_by<'a>(
+    members: &[&'a NodeInfo],
+    leader_id: Option<&str>,
+    status: &AppStatus,
+) -> Option<&'a NodeInfo> {
+    if leader_id.is_some() || members.len() != 2 || status.online {
+        return None;
+    }
+    let node_id = &status.app.as_ref()?.node_id;
+    members.iter().find(|n| n.node_id == *node_id).copied()
+}
+
+pub fn describe_recovery(copy: &CopyInfo, old: &str, is_blocked: bool) -> String {
+    let mut text = format!(
+        "{} is offline, so the app starts from its {}. Newer data is lost. \
+         Make sure that {} is off, or the app runs twice.",
+        old,
+        describe_copy(copy),
+        old
+    );
+    if is_blocked {
+        text += &format!(
+            " {} is also removed from the cluster, since nothing can change without it. \
+             It joins again when it is back.",
+            old
+        );
+    }
+    text
+}
+
+/// Start an app whose node is gone from its newest copy. `blocked_by` is removed first
+pub async fn recover(
+    client: &mut Client,
+    app: &str,
+    node: Option<String>,
+    blocked_by: Option<&NodeInfo>,
+) -> Result<String, Error> {
+    if let Some(old) = blocked_by {
+        nodes::remove(client, &old.node_id).await?;
+    }
+    let request = RestoreAppRequest {
+        app_id: app.to_string(),
+        node,
+        ..Default::default()
+    };
+    restore(client, request).await
 }
 
 /// Delete the copies of a removed app
@@ -319,20 +378,17 @@ pub fn age(ms: u64) -> String {
     }
 }
 
-async fn restore(
-    client: &mut Client,
-    app_id: String,
-    created_ms: u64,
-    app: Option<App>,
-) -> Result<String, Error> {
-    let done = format!("App '{}' starts from its last copy", app_id);
-    let request = RestoreAppRequest {
-        app_id,
-        created_ms,
-        app,
-    };
-    let response = client.restore_app(request).await.map_err(message)?;
-    finish(response.into_inner(), done)
+async fn restore(client: &mut Client, request: RestoreAppRequest) -> Result<String, Error> {
+    let done = format!("App '{}' starts from its last copy", request.app_id);
+    let start = Instant::now();
+    loop {
+        match client.restore_app(request.clone()).await {
+            Err(e) if e.code() == Code::Unavailable && start.elapsed() < RESTORE_TIMEOUT => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            response => return finish(response.map_err(message)?.into_inner(), done),
+        }
+    }
 }
 
 async fn change(
@@ -601,5 +657,28 @@ mod tests {
             assert_eq!(date(secs * 1000, true), expected);
             assert_eq!(date(secs * 1000, false), expected[..10]);
         }
+    }
+
+    #[test]
+    fn only_a_pair_is_blocked_by_its_lost_node() {
+        let node = |id: &str| NodeInfo {
+            node_id: id.to_string(),
+            ..Default::default()
+        };
+        let nodes = ["a", "b", "c"].map(node);
+        let all: Vec<_> = nodes.iter().collect();
+        let status = |online| AppStatus {
+            app: Some(App {
+                node_id: "b".to_string(),
+                ..Default::default()
+            }),
+            online,
+            ..Default::default()
+        };
+        let offline = status(false);
+        assert_eq!(blocked_by(&all[..2], None, &offline), Some(&nodes[1]));
+        assert_eq!(blocked_by(&all[..2], Some("a"), &offline), None);
+        assert_eq!(blocked_by(&all[..2], None, &status(true)), None);
+        assert_eq!(blocked_by(&all, None, &offline), None);
     }
 }

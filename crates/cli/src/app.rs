@@ -11,7 +11,7 @@ use cli::{
 };
 use mesh::{
     auth::Token,
-    undergrid::{AppStatus, CopyInfo, GetAppLogsRequest},
+    undergrid::{AppStatus, CopyInfo, GetAppLogsRequest, GetNodesRequest},
 };
 
 #[derive(Subcommand)]
@@ -49,6 +49,9 @@ pub enum AppCommands {
     /// Start an app whose node is gone from its newest copy
     Recover {
         app: String,
+        /// Hostname or ID of the new node, chosen for you if not set
+        #[arg(long)]
+        to: Option<String>,
         /// Do not ask
         #[arg(long)]
         yes: bool,
@@ -129,15 +132,32 @@ pub async fn run(command: AppCommands, client: &mut Client, token: &Token) -> Re
                 apps::remove(client, token, &app, keep_volumes).await?
             }
         }
-        AppCommands::Recover { app, yes } => {
-            let copy = apps::recoverable(&apps::get_apps(client).await?, &app)?;
+        AppCommands::Recover { app, to, yes } => {
+            let known = apps::get_apps(client).await?;
+            let copy = apps::recoverable(&known, &app)?;
+            let status = apps::live(&known, &app).ok_or_else(|| format!("Unknown app {}", app))?;
+            let cluster = client
+                .get_nodes(GetNodesRequest {})
+                .await
+                .map_err(message)?;
+            let cluster = cluster.into_inner();
+            let members: Vec<_> = cluster.nodes.iter().collect();
+            // Checked before the old node is removed
+            if let Some(to) = &to
+                && !members.iter().any(|n| {
+                    let is_old = (status.app.as_ref()).is_some_and(|a| a.node_id == n.node_id);
+                    !is_old && (n.hostname == *to || n.node_id == *to)
+                })
+            {
+                return Err(format!("No node {} is online", to).into());
+            }
+            let blocked_by = apps::blocked_by(&members, cluster.leader_id.as_deref(), status);
             println!(
-                "Found a {}, newer data is lost.",
-                apps::describe_copy(&copy)
+                "{}",
+                apps::describe_recovery(&copy, &status.hostname, blocked_by.is_some())
             );
-            println!("Make sure that its old machine is off, or the app runs twice.");
             confirm("Recover the app?", yes)?;
-            apps::recover(client, &app).await?
+            apps::recover(client, &app, to, blocked_by).await?
         }
         AppCommands::Forget { app, yes } => {
             let known = apps::get_apps(client).await?;

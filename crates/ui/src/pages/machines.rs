@@ -88,7 +88,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
         Some(Clicked::Remove(node)) => state.ask(
             format!("Remove {}?", node.hostname),
             "Only do this if the machine is gone for good. The other machines continue without it. \
-             Its apps stay offline until you recover them."
+             Its apps stay offline until you move them."
                 .to_string(),
             "Remove",
             Box::new(move |state| {
