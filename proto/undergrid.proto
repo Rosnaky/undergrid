@@ -492,6 +492,8 @@ message RestoreAppRequest {
     uint64 created_ms = 2;
     // Replaces the settings in the copy
     App app = 3;
+    // Hostname or ID of the new node, the leader chooses if not set
+    optional string node = 4;
 }
 
 message ForgetAppRequest {

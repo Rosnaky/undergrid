@@ -3735,8 +3735,8 @@ volumes: {data: {}}
     // An app is only recovered if its node is gone
     let recover = RestoreAppRequest {
         app_id: "test".to_string(),
-        created_ms: 0,
-        app: None,
+        node: Some(nodes[new].node_id.clone()),
+        ..Default::default()
     };
     let mut client = pool.get(&addr(new)).await.unwrap();
     assert!(client.restore_app(recover.clone()).await.is_err());
@@ -3744,7 +3744,22 @@ volumes: {data: {}}
         task.abort();
     }
     nodes[old].shutdown_tx.take().unwrap().send(()).unwrap();
-    sleep(Duration::from_millis(500)).await;
+    let old_hostname = nodes[old].state.read().await.hostname.clone();
+    // The app is still listed without a leader
+    let mut status = Default::default();
+    for _ in 0..100 {
+        if let Ok(response) = client.get_apps(GetAppsRequest {}).await {
+            status = response.into_inner().apps.remove(0);
+            if !status.online {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!((&status.hostname, status.online), (&old_hostname, false));
+    assert_eq!(status.address, "");
+    let cluster = client.get_nodes(GetNodesRequest {}).await.unwrap();
+    assert_eq!(cluster.into_inner().leader_id, None);
     let forget = ForgetNodeRequest {
         node: nodes[old].node_id.clone(),
     };
@@ -3759,7 +3774,6 @@ volumes: {data: {}}
         sleep(Duration::from_millis(100)).await;
     }
     let status = known.unwrap().apps.remove(0);
-    let old_hostname = nodes[old].state.read().await.hostname.clone();
     assert_eq!((status.hostname, status.online), (old_hostname, false));
     let mut error = String::new();
     for _ in 0..50 {
@@ -3885,7 +3899,7 @@ volumes: {data: {}}
     let restore = RestoreAppRequest {
         app_id: "test".to_string(),
         created_ms: copy.created_ms,
-        app: None,
+        ..Default::default()
     };
     let restored = client.restore_app(restore.clone()).await.unwrap();
     assert_eq!(restored.into_inner().error, "");
@@ -3996,6 +4010,7 @@ async fn old_copies_do_not_replace_newer_ones() {
     let mut s = leader.state.write().await;
     s.orchestrator.apps.insert(app.id.clone(), app);
     drop(s);
+    let ticks_pool = pool.clone();
     let service = NodeAgentService::new(leader.state.clone(), pool);
     let copy = |created_ms| CopyInfo {
         app_id: "test".to_string(),
@@ -4027,7 +4042,7 @@ async fn old_copies_do_not_replace_newer_ones() {
     let restore = RestoreAppRequest {
         app_id: "test".to_string(),
         created_ms: 2,
-        app: None,
+        ..Default::default()
     };
     leader.state.write().await.orchestrator.apps.clear();
     let early = service.restore_app(Request::new(restore.clone())).await;
@@ -4041,6 +4056,35 @@ async fn old_copies_do_not_replace_newer_ones() {
     let _ = ask(&other.node_id, vec![copy(1)], None).await;
     let unknown = service.restore_app(Request::new(restore)).await;
     assert_eq!(unknown.unwrap_err().code(), tonic::Code::FailedPrecondition);
+
+    // The chosen node is used, even if only the other one has the copy
+    let lost = App {
+        id: "test".to_string(),
+        node_id: "gone".to_string(),
+        created_ms: 1,
+        ..Default::default()
+    };
+    let mut s = leader.state.write().await;
+    s.orchestrator.apps.insert(lost.id.clone(), lost);
+    drop(s);
+    set_fake_resources(&leader.state).await;
+    let recover = |node: &str| {
+        let request = RestoreAppRequest {
+            app_id: "test".to_string(),
+            node: Some(node.to_string()),
+            ..Default::default()
+        };
+        service.restore_app(Request::new(request))
+    };
+    let refused = recover("gone").await.unwrap_err();
+    assert!(refused.message().contains("No node gone"), "{}", refused);
+    let states = [&a.state, &b.state];
+    let ticks = run_raft_ticks(&states, &ticks_pool, Duration::from_millis(1500));
+    let (recovered, ()) = tokio::join!(recover(&leader.node_id), ticks);
+    assert_eq!(recovered.unwrap().into_inner().error, "");
+    let s = leader.state.read().await;
+    assert_eq!(s.orchestrator.apps["test"].node_id, leader.node_id);
+    drop(s);
 
     shutdown_node(a);
     shutdown_node(b);

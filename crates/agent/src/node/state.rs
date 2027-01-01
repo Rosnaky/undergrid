@@ -193,6 +193,17 @@ impl NodeState {
         Some((peer.hostname.clone(), peer.addr()))
     }
 
+    /// ID of the node with this hostname or ID
+    pub fn find_node(&self, name: &str) -> Result<String, String> {
+        let members = self.members().into_iter();
+        let mut found = members.filter(|n| n.hostname == name || n.node_id == name);
+        match (found.next(), found.next()) {
+            (Some(node), None) => Ok(node.node_id),
+            (None, _) => Err(format!("No node {} is online", name)),
+            _ => Err("Several nodes have this name, use the node ID".to_string()),
+        }
+    }
+
     /// Copies on online nodes, as far as they have told this leader
     pub fn copy_sources(&self, own_copies: Vec<CopyInfo>) -> Vec<CopySource> {
         let own_id = &self.raft.node_id;

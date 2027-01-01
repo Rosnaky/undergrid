@@ -211,9 +211,9 @@ A node uses at most 10 GB for copies. Change `backup_space_gb` in its `~/.underg
 
 If the node of an app is gone, start the app from its newest copy on another node. **Turn the old machine off first**, or the app runs twice. Changes since the copy are lost.
 ```
-undergrid --node http://<NODE_IP>:7070 app recover <app>
+undergrid --node http://<NODE_IP>:7070 app recover <app> --to <hostname>
 ```
-With 2 nodes, run `node remove` for the old one before that, as described [below](#when-a-machine-fails). If the old machine comes back, it stops the app but keeps its old volumes until you delete them with `docker volume rm`.
+Without `--to`, a node that already has the copy is preferred. In the window, use "Move to" of the app, as for any other move. With 2 nodes this also removes the old one from the cluster, since nothing can change otherwise. If the old machine comes back, it stops the app but keeps its old volumes until you delete them with `docker volume rm`.
 
 If a node cannot bring the data back, for example because of such old volumes, `app status` says why. Pick another node with `app move`.
 
@@ -279,6 +279,8 @@ The cluster needs a majority to work: with 3 nodes one may fail, with 2 nodes no
 ```
 undergrid --node http://<NODE_IP>:7070 node remove <hostname>
 ```
+Without a majority you can still see the nodes and apps, but not change them.
+
 A node that is left alone and should only use `--bind 127.0.0.1` does not start while it remembers the others. If they are gone for good, delete `raft-<PORT>.json` in its `~/.undergrid` and start it again. Its jobs and apps are kept.
 
 ### Joining two clusters

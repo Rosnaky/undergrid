@@ -27,7 +27,7 @@ use crate::{
     node::state::save,
     orchestrator::now_ms,
     server::{
-        app_data::{failed, fill_volumes, send_volumes},
+        app_data::{failed, fill_volumes, no_room, send_volumes},
         node_agent::{NodeAgentService, save_failed},
     },
 };
@@ -665,13 +665,19 @@ impl NodeAgentService {
 
         let (nodes, holders) = {
             let s = self.state.read().await;
+            let target = req.node.as_deref().map(|n| s.find_node(n)).transpose();
+            let target = target.map_err(failed)?;
+            if target.as_ref().is_some_and(|id| !s.has_room(id, &app)) {
+                return Err(failed(no_room(req.node.as_deref().unwrap_or_default())));
+            }
             let holds = |id: &str| {
                 let addr = s.hostname_and_addr(id).map(|(_, addr)| addr);
                 sources.iter().any(|(c, s)| {
                     c.taken_ms == newest.taken_ms && Some(&s.address) == addr.as_ref()
                 })
             };
-            let nodes = s.free_resources();
+            let mut nodes = s.free_resources();
+            nodes.retain(|n| target.as_ref().is_none_or(|id| *id == n.node_id));
             let holders = nodes.iter().filter(|n| holds(&n.node_id)).cloned();
             let holders: Vec<_> = holders.collect();
             (nodes, holders)

@@ -169,19 +169,13 @@ impl NodeAgentService {
         }
         let (target_id, addr) = {
             let s = self.state.read().await;
-            if req.hostname == s.hostname || req.hostname == s.raft.node_id {
+            let target_id = s.find_node(&req.hostname).map_err(failed)?;
+            if target_id == s.raft.node_id {
                 return Err(failed("The app is already on this node"));
             }
-            let mut found = s
-                .raft
-                .peers
-                .iter()
-                .filter(|p| p.hostname == req.hostname || p.node_id == req.hostname);
-            match (found.next(), found.next()) {
-                (Some(peer), None) => (peer.node_id.clone(), peer.addr()),
-                (None, _) => return Err(failed(format!("No node {} is online", req.hostname))),
-                _ => return Err(failed("Several nodes have this name, use the node ID")),
-            }
+            let target = s.hostname_and_addr(&target_id);
+            let (_, addr) = target.ok_or_else(|| failed("The node is gone"))?;
+            (target_id, addr)
         };
         let assign = AssignAppRequest {
             app_id: app.id.clone(),

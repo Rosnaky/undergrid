@@ -414,13 +414,14 @@ fn save_token(text: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::Node;
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
     };
     use mesh::{
         auth::Token,
-        undergrid::{App, AppStatus, GetAppsResponse},
+        undergrid::{App, AppStatus, CopyInfo, CopySource, GetAppsResponse, NodeInfo},
     };
 
     /// Nothing listens there, so the state is never refreshed
@@ -617,6 +618,39 @@ mod tests {
             assert!(window.state().question.is_none());
             assert_eq!(window.state().tasks.len(), 1);
         }
+    }
+
+    #[test]
+    fn offline_app_can_be_moved() {
+        let mut window = window("");
+        let snapshot = window.state_mut().snapshot.as_mut().unwrap();
+        let node = |id: &str, hostname: &str, version: Option<&str>| Node {
+            info: NodeInfo {
+                node_id: id.to_string(),
+                hostname: hostname.to_string(),
+                ..Default::default()
+            },
+            version: version.map(String::from),
+        };
+        snapshot.nodes = vec![node("a", "laptop", None), node("b", "desktop", Some("1"))];
+        snapshot.apps.copies = vec![CopySource {
+            copy: Some(CopyInfo {
+                app_id: "pineventory".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        window.run_steps(2);
+        window.get_by_label_contains("Move to").click();
+        window.run_steps(3);
+        window.get_by_label("desktop").click();
+        window.run_steps(3);
+        let question = window.state().question.as_ref().unwrap();
+        assert_eq!(question.title, "Move pineventory to desktop?");
+        assert!(question.text.contains("removed from the cluster"));
+        window.get_by_label("Move").click();
+        window.run_steps(3);
+        assert_eq!(window.state().tasks.len(), 1);
     }
 
     #[test]

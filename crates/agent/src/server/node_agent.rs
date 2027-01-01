@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -29,7 +29,7 @@ use runtime::{
 };
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::{
     apps,
@@ -101,6 +101,26 @@ impl NodeAgentService {
             .await
             .map(Some)
             .map_err(|e| Status::internal(e.to_string()))
+    }
+
+    async fn offline_peers(&self) -> HashSet<String> {
+        let peers = self.state.read().await.raft.peers.clone();
+        let pings: Vec<_> = peers
+            .into_iter()
+            .map(|peer| {
+                let pool = self.client_pool.clone();
+                tokio::spawn(async move {
+                    let addr = peer.addr();
+                    let ping = tokio::time::timeout(LEADER_TIMEOUT, ping(&pool, &addr));
+                    (!matches!(ping.await, Ok(Ok(_)))).then_some(peer.node_id)
+                })
+            })
+            .collect();
+        let mut offline = HashSet::new();
+        for ping in pings {
+            offline.extend(ping.await.ok().flatten());
+        }
+        offline
     }
 
     /// Change the apps as the leader and wait until a majority knows
@@ -845,9 +865,13 @@ impl NodeAgent for NodeAgentService {
         &self,
         request: Request<GetAppsRequest>,
     ) -> Result<Response<GetAppsResponse>, Status> {
-        if let Some(mut leader) = self.leader().await? {
-            return leader.get_apps(request.into_inner()).await;
-        }
+        let offline = match self.leader().await {
+            Ok(Some(mut leader)) => return leader.get_apps(request.into_inner()).await,
+            Ok(None) => HashSet::new(),
+            // Without a leader this node tells what it knows
+            Err(e) if e.code() == Code::Unavailable => self.offline_peers().await,
+            Err(e) => return Err(e),
+        };
         let own_copies = self.list_own_copies().await;
         let s = self.state.read().await;
         let apps = s
@@ -856,12 +880,13 @@ impl NodeAgent for NodeAgentService {
             .values()
             .map(|app| {
                 let (hostname, address) = s.hostname_and_addr(&app.node_id).unzip();
+                let online = hostname.is_some() && !offline.contains(&app.node_id);
                 AppStatus {
                     app: Some(App {
                         bundle: vec![],
                         ..app.clone()
                     }),
-                    online: hostname.is_some(),
+                    online,
                     hostname: hostname
                         .or_else(|| Some(app.hostname.clone()).filter(|h| !h.is_empty()))
                         .unwrap_or_else(|| app.node_id.clone()),
@@ -870,7 +895,7 @@ impl NodeAgent for NodeAgentService {
                         .get(&app.id)
                         .filter(|r| r.node_id == app.node_id)
                         .cloned(),
-                    address: address.unwrap_or_default(),
+                    address: address.filter(|_| online).unwrap_or_default(),
                 }
             })
             .collect();

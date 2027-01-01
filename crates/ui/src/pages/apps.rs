@@ -18,7 +18,7 @@ enum Clicked {
     Stop(String),
     Move(String, String),
     Remove(String),
-    Recover(String),
+    Recover(String, String),
     Forget(String, CopyInfo),
 }
 
@@ -117,21 +117,23 @@ fn show_app(
         } else if ui.button("Start").clicked() {
             *clicked = Some(Clicked::Start(app.id.clone()));
         }
-        if status.online {
+        if !app.node_id.is_empty() {
             let others: Vec<_> = nodes.iter().filter(|n| **n != status.hostname).collect();
             ui.add_enabled_ui(!others.is_empty(), |ui| {
                 ui.menu_button("Move to", |ui| {
                     for node in others {
                         if ui.button(*node).clicked() {
-                            *clicked = Some(Clicked::Move(app.id.clone(), node.to_string()));
+                            let (app, node) = (app.id.clone(), node.to_string());
+                            *clicked = Some(match status.online {
+                                true => Clicked::Move(app, node),
+                                false => Clicked::Recover(app, node),
+                            });
                         }
                     }
                 })
                 .response
                 .on_disabled_hover_text("No other machine is online");
             });
-        } else if !app.node_id.is_empty() && ui.button("Recover...").clicked() {
-            *clicked = Some(Clicked::Recover(app.id.clone()));
         }
         if ui.button("Remove...").clicked() {
             *clicked = Some(Clicked::Remove(app.id.clone()));
@@ -202,8 +204,11 @@ fn handle(state: &mut State, clicked: Clicked) {
             }),
         ),
         Clicked::Remove(app) => ask_remove(state, app),
-        Clicked::Recover(app) => {
+        Clicked::Recover(app, node) => {
             let Some(snapshot) = &state.snapshot else {
+                return;
+            };
+            let Some(status) = apps::live(&snapshot.apps, &app) else {
                 return;
             };
             let copy = match apps::recoverable(&snapshot.apps, &app) {
@@ -217,18 +222,21 @@ fn handle(state: &mut State, clicked: Clicked) {
                     return;
                 }
             };
+            let members: Vec<_> = snapshot.nodes.iter().map(|n| &n.info).collect();
+            let blocked_by = apps::blocked_by(&members, snapshot.leader_id.as_deref(), status);
+            let blocked_by = blocked_by.cloned();
             state.ask(
-                format!("Recover {}?", app),
-                format!(
-                    "It starts on another machine from its {}, newer data is lost. \
-                     Make sure that its old machine is off, or the app runs twice.",
-                    apps::describe_copy(&copy)
-                ),
-                "Recover",
+                format!("Move {} to {}?", app, node),
+                apps::describe_recovery(&copy, &status.hostname, blocked_by.is_some()),
+                "Move",
                 Box::new(move |state| {
-                    state.start(format!("Recover {}", app), |target, _| async move {
-                        apps::recover(&mut target.connect().await?, &app).await
-                    });
+                    state.start(
+                        format!("Move {} to {}", app, node),
+                        |target, _| async move {
+                            let mut client = target.connect().await?;
+                            apps::recover(&mut client, &app, Some(node), blocked_by.as_ref()).await
+                        },
+                    );
                 }),
             );
         }
