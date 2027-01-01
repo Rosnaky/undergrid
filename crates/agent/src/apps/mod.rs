@@ -281,16 +281,20 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             );
         }
 
-        let (root, port, wanted) = {
+        let (root, port, wanted, saved) = {
             let s = state.read().await;
             let ready = s.synced
                 || matches!(s.raft.role, Role::Leader)
                 || s.uptime_secs() > SYNC_TIMEOUT_SECS;
             let version = Some(s.raft.data_version);
-            if !ready || (version == last_version && last_check.elapsed() < CHECK_INTERVAL) {
+            let is_saved = s.saved_version() >= s.raft.data_version;
+            let is_new = is_saved && version != last_version;
+            if !ready || (!is_new && last_check.elapsed() < CHECK_INTERVAL) {
                 continue;
             }
-            last_version = version;
+            if is_saved {
+                last_version = version;
+            }
             last_check = Instant::now();
             let wanted: BTreeMap<String, App> = s
                 .orchestrator
@@ -299,13 +303,20 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 .filter(|app| app.node_id == s.raft.node_id)
                 .map(|app| (app.id.clone(), app.clone()))
                 .collect();
-            (s.apps_dir(), s.port, wanted)
+            let saved = (!is_saved).then(|| s.saved_apps.clone());
+            (s.apps_dir(), s.port, wanted, saved)
         };
 
         let mut ids: HashSet<String> = local_apps(&root).into_iter().collect();
         ids.extend(wanted.keys().cloned());
         for id in ids {
             let app = wanted.get(&id).cloned();
+            // Otherwise a crash could bring back an app whose data is already deleted
+            if let Some(saved) = &saved
+                && !app.as_ref().is_some_and(|a| saved.contains(a))
+            {
+                continue;
+            }
             let deployment = app.as_ref().map(deployment).unwrap_or_default();
             let waiting = retries
                 .get(&id)

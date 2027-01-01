@@ -45,6 +45,13 @@ impl From<&RaftNode> for SavedRaft {
     }
 }
 
+/// What has to be written, made while the state is locked
+pub struct Snapshot {
+    raft: SavedRaft,
+    version: DataVersion,
+    jobs: Option<ReplicateJobsRequest>,
+}
+
 /// Keeps the raft state and the jobs on disk
 pub struct Storage {
     // Separate files since the term can change every second
@@ -102,20 +109,27 @@ impl Storage {
         Ok((storage, jobs))
     }
 
-    /// Write what changed since the last save
-    pub fn save(
-        &mut self,
+    pub fn snapshot(
+        &self,
         raft: &RaftNode,
         jobs: impl FnOnce() -> ReplicateJobsRequest,
-    ) -> io::Result<()> {
-        let current = SavedRaft::from(raft);
-        if current != self.raft {
-            write(&self.raft_path, &serde_json::to_vec(&current)?)?;
-            self.raft = current;
+    ) -> Snapshot {
+        Snapshot {
+            raft: raft.into(),
+            version: raft.data_version,
+            jobs: (raft.data_version != self.version).then(jobs),
         }
-        if raft.data_version != self.version {
-            write(&self.jobs_path, &jobs().encode_to_vec())?;
-            self.version = raft.data_version;
+    }
+
+    /// Write what changed since the last save
+    pub fn save(&mut self, snapshot: Snapshot) -> io::Result<()> {
+        if snapshot.raft != self.raft {
+            write(&self.raft_path, &serde_json::to_vec(&snapshot.raft)?)?;
+            self.raft = snapshot.raft;
+        }
+        if let Some(jobs) = snapshot.jobs {
+            write(&self.jobs_path, &jobs.encode_to_vec())?;
+            self.version = snapshot.version;
         }
         Ok(())
     }

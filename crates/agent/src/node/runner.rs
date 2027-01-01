@@ -14,11 +14,13 @@ use crate::{
         send_vote_request,
     },
     defines::{OFFLINE_TIMEOUT_MS, QUORUM_TIMEOUT_MS},
-    node::state::NodeState,
+    node::state::{NodeState, save},
 };
 
 /// Wait before asking a node again that could not take an app, since each try can stop it
 const REFUSED_MOVE_DELAY: Duration = Duration::from_secs(6 * 60 * 60);
+
+const REPLICATE_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
     let role = {
@@ -29,18 +31,18 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
     if matches!(role, Role::Follower) || matches!(role, Role::Candidate) {
         let election_msgs = {
             let mut s = state.write().await;
-            if !s.raft.should_start_election() {
+            // Its growing term would push out the leader
+            if s.is_disk_broken() || !s.raft.should_start_election() {
                 return;
             }
             tracing::info!(term = s.raft.term, "Starting election");
-            let msgs = s.raft.start_election();
-            // Never vote twice in a term, even after a restart
-            if let Err(e) = s.save() {
-                tracing::error!("Could not save state, not asking for votes: {}", e);
-                return;
-            }
-            msgs
+            s.raft.start_election()
         };
+        // Never vote twice in a term, even after a restart
+        if let Err(e) = save(state).await {
+            tracing::error!("Could not save state, not asking for votes: {}", e);
+            return;
+        }
 
         let mut vote_futures = vec![];
         for msg in election_msgs {
@@ -96,6 +98,11 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
             // Step down before removing peers
             if s.raft.step_down_without_quorum(now, QUORUM_TIMEOUT_MS) {
                 tracing::warn!("Lost contact with the majority, stepping down");
+                return;
+            }
+            if s.is_disk_broken() && s.raft.is_replaceable(now, QUORUM_TIMEOUT_MS) {
+                tracing::error!("Could not save state for a while, stepping down");
+                s.raft.step_down();
                 return;
             }
             s.raft.handle_offline_timeout(now, OFFLINE_TIMEOUT_MS)
@@ -205,6 +212,10 @@ async fn send_jobs_to_followers(state: &Arc<RwLock<NodeState>>, pool: &ClientPoo
         let (state, pool, request) = (state.clone(), pool.clone(), request.clone());
         tokio::spawn(async move {
             let result = replicate_jobs(&pool, &addr, request).await;
+            if result.is_err() {
+                // Its disk could be full
+                tokio::time::sleep(REPLICATE_RETRY_DELAY).await;
+            }
             let mut s = state.write().await;
             s.replicating.remove(&node_id);
             match result {
@@ -272,15 +283,15 @@ fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, po
 }
 
 pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool) {
-    let to_dispatch: Vec<(String, TaskSpec, String)> = {
+    // Peers, terms and task results since the last tick
+    if let Err(e) = save(state).await {
+        tracing::error!("Could not save state: {}", e);
+        return;
+    }
+
+    let mut to_dispatch: Vec<(String, TaskSpec, String)> = {
         let mut guard = state.write().await;
         let s = &mut *guard;
-
-        // Peers, terms and task results since the last tick
-        if let Err(e) = s.save() {
-            tracing::error!("Could not save state: {}", e);
-            return;
-        }
 
         if !matches!(s.raft.role, raft::Role::Leader) {
             return;
@@ -296,7 +307,7 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
             .orchestrator
             .requeue_missing_tasks(&s.raft.node_id, &s.running_tasks);
         if lost || missing {
-            s.raft.bump_data_version();
+            s.jobs_changed();
         }
 
         let job_count = s.orchestrator.jobs.len();
@@ -320,20 +331,34 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
         let nodes = s.free_resources();
         let placed = s.orchestrator.place_apps(&nodes);
         if placed || !all_dispatches.is_empty() {
-            s.raft.bump_data_version();
-            if let Err(e) = s.save() {
-                tracing::error!("Could not save state, not dispatching: {}", e);
-                for (job_id, spec, _) in &all_dispatches {
-                    s.orchestrator.requeue_task(job_id, &spec.id);
-                }
-                return;
-            }
+            s.jobs_changed();
         }
 
         reschedule_failing_apps(state, s, pool);
 
         all_dispatches
     };
+
+    if !to_dispatch.is_empty() {
+        let saved = save(state).await;
+        let mut s = state.write().await;
+        // The new leader owns the jobs now
+        if !matches!(s.raft.role, Role::Leader) {
+            return;
+        }
+        // A slow disk leaves time to requeue a task
+        to_dispatch.retain(|(job_id, spec, node_id)| {
+            s.orchestrator.is_running_on(job_id, &spec.id, node_id)
+        });
+        if let Err(e) = saved {
+            tracing::error!("Could not save state, not dispatching: {}", e);
+            for (job_id, spec, _) in &to_dispatch {
+                s.orchestrator.requeue_task(job_id, &spec.id);
+            }
+            s.jobs_changed();
+            return;
+        }
+    }
 
     for (job_id, spec, node_id) in to_dispatch {
         tracing::info!(
@@ -371,7 +396,7 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
                     return;
                 }
                 s.orchestrator.requeue_task(&job_id, &task_id);
-                s.raft.bump_data_version();
+                s.jobs_changed();
             }
         }
     }

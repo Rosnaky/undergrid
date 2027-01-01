@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 use tokio::time::sleep;
 
 use agent::client::client_pool::ClientPool;
-use agent::node::state::NodeState;
+use agent::node::state::{NodeState, save};
 use agent::server::node_agent::NodeAgentService;
 use mesh::undergrid::node_agent_server::NodeAgentServer;
 
@@ -2555,6 +2555,148 @@ async fn jobs_survive_a_restart_of_all_nodes() {
 }
 
 #[tokio::test]
+async fn a_slow_disk_does_not_cost_the_leader() {
+    let ports = allocate_ports(2);
+    let dirs = [temp_dir(), temp_dir()];
+    let pool = ClientPool::new(test_token());
+    let a = start_node("A", ports[0]).await;
+    let b = start_node("B", ports[1]).await;
+    a.state.write().await.load(&dirs[0]).unwrap();
+    b.state.write().await.load(&dirs[1]).unwrap();
+    wire_peers(&[&a, &b]).await;
+    let states = [&a.state, &b.state];
+    run_raft_ticks(&states, &pool, Duration::from_secs(3)).await;
+    assert_eq!(count_leaders(&states).await, 1);
+    let term = get_term(&a.state).await;
+    let leader = match get_role(&a.state).await {
+        raft::Role::Leader => 0,
+        _ => 1,
+    };
+
+    for (job, slow) in [("follower", 1 - leader), ("leader", leader)] {
+        // Writing to a pipe that nobody reads hangs
+        let pipe = dirs[slow].join(format!("jobs-{}.partial", ports[slow]));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (submit_pool, addr) = (pool.clone(), format!("http://127.0.0.1:{}", ports[leader]));
+        let submitted = tokio::spawn(async move {
+            let tasks = vec![make_proto_task("a", vec![]).try_into().unwrap()];
+            agent::client::submit_job(&submit_pool, &addr, job.to_string(), tasks).await
+        });
+        // Longer than the leader goes on without a majority
+        let ticks = run_raft_ticks(&states, &pool, Duration::from_secs(4));
+        let ticked = tokio::time::timeout(Duration::from_secs(8), ticks).await;
+        let is_finished = submitted.is_finished();
+        let is_saved = {
+            let s = states[slow].read().await;
+            s.saved_version() >= s.raft.data_version
+        };
+
+        // Lets the write fail, the next one works again
+        let reader = std::fs::File::options().read(true).write(true).open(&pipe);
+        std::fs::remove_file(&pipe).unwrap();
+        run_raft_ticks(&states, &pool, Duration::from_secs(2)).await;
+        drop(reader.unwrap());
+
+        assert!(ticked.is_ok(), "A new election started");
+        assert!(!is_finished, "Confirmed before it was saved");
+        assert!(!is_saved);
+        let result = submitted.await.unwrap();
+        if slow == leader {
+            assert!(result.is_err(), "Confirmed without being saved");
+        }
+        save(states[slow]).await.unwrap();
+        for state in states {
+            assert_eq!(get_term(state).await, term);
+            assert!(state.read().await.orchestrator.jobs.contains_key(job));
+        }
+        assert!(matches!(get_role(states[leader]).await, raft::Role::Leader));
+    }
+
+    shutdown_node(a);
+    shutdown_node(b);
+    for dir in dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_leader_with_a_broken_disk_is_replaced() {
+    let (a, b, c, pool) = start_3_node_cluster().await;
+    let nodes = [&a, &b, &c];
+    let states = nodes.map(|n| &n.state);
+    run_raft_ticks(&states, &pool, Duration::from_secs(3)).await;
+    let old = get_leader_id(&states).await.unwrap();
+    let broken = nodes.into_iter().find(|n| n.node_id == old).unwrap();
+    let dir = temp_dir();
+    // Nothing can be written there
+    std::fs::create_dir_all(dir.join(format!("raft-{}.partial", broken.port))).unwrap();
+    {
+        let mut s = broken.state.write().await;
+        let (term, jobs) = (s.raft.term, s.raft.data_version);
+        let peers = s.raft.peers.clone();
+        s.load(&dir).unwrap();
+        (s.raft.term, s.raft.data_version, s.raft.peers) = (term, jobs, peers);
+        s.unsaved_since = Some(tokio::time::Instant::now() - Duration::from_secs(31));
+    }
+
+    // A higher term would push out the next leader
+    let term = get_term(&broken.state).await;
+    run_raft_ticks(&[&broken.state], &pool, Duration::from_secs(2)).await;
+    assert_eq!(count_leaders(&states).await, 0);
+    assert_eq!(get_term(&broken.state).await, term);
+
+    run_raft_ticks(&states, &pool, Duration::from_secs(4)).await;
+    assert_eq!(count_leaders(&states).await, 1);
+    assert_ne!(get_leader_id(&states).await, Some(old));
+
+    std::fs::remove_dir_all(dir).unwrap();
+    for node in [a, b, c] {
+        shutdown_node(node);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_and_waiting_saves_are_tracked() {
+    let dir = temp_dir();
+    let state = RwLock::new(NodeState::new(
+        "A".to_string(),
+        "test-host".to_string(),
+        "127.0.0.1".to_string(),
+        7070,
+        Orchestrator::new(DrfScheduler),
+    ));
+    state.write().await.load(&dir).unwrap();
+    {
+        let mut s = state.write().await;
+        s.orchestrator
+            .apps
+            .insert("a".to_string(), Default::default());
+        s.jobs_changed();
+    }
+    // Goes on writing after it is cancelled
+    assert!(futures::poll!(Box::pin(save(&state))).is_pending());
+    save(&state).await.unwrap();
+    assert_eq!(state.read().await.saved_apps.len(), 1);
+
+    // The second save starts while the first one ends, and hangs
+    state.write().await.jobs_changed();
+    let mut first = Box::pin(save(&state));
+    assert!(futures::poll!(&mut first).is_pending());
+    state.write().await.raft.term += 1;
+    let pipe = dir.join("raft-7070.partial");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let both = futures::future::join(save(&state), first);
+    let ended = tokio::time::timeout(Duration::from_millis(500), both).await;
+    let is_noticed = state.read().await.unsaved_since.is_some();
+    drop(std::fs::File::options().read(true).write(true).open(&pipe));
+    assert!(ended.is_err());
+    assert!(is_noticed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn votes_are_remembered_after_a_restart() {
     let dir = temp_dir();
     let new_state = || {
@@ -2574,16 +2716,36 @@ async fn votes_are_remembered_after_a_restart() {
         )
     };
 
-    let mut before = new_state();
-    before.load(&dir).unwrap();
-    assert!(vote(&mut before, "B"));
-    before.save().unwrap();
+    let before = RwLock::new(new_state());
+    before.write().await.load(&dir).unwrap();
+    assert!(vote(&mut *before.write().await, "B"));
+    save(&before).await.unwrap();
 
     let mut after = new_state();
     after.load(&dir).unwrap();
     assert_eq!(after.raft.term, 7);
     assert!(!vote(&mut after, "C"));
     assert!(vote(&mut after, "B"));
+
+    // Apps that are not saved must not be mistaken for saved ones
+    let app = |id: &str| mesh::undergrid::App {
+        id: id.to_string(),
+        ..Default::default()
+    };
+    let add = |s: &mut NodeState, id: &str| {
+        s.orchestrator.apps.insert(id.to_string(), app(id));
+        s.jobs_changed();
+    };
+    add(&mut *before.write().await, "saved");
+    save(&before).await.unwrap();
+    let restarted = RwLock::new(new_state());
+    restarted.write().await.load(&dir).unwrap();
+    std::fs::create_dir(dir.join("jobs-7070.partial")).unwrap();
+    for state in [&before, &restarted] {
+        add(&mut *state.write().await, "new");
+        assert!(save(state).await.is_err());
+        assert_eq!(state.read().await.saved_apps, [app("saved")]);
+    }
 
     // Starting without the saved state could lose jobs
     std::fs::write(dir.join("raft-7070.json"), "{\"term\":").unwrap();
@@ -2771,6 +2933,10 @@ services:
         let start = web_start();
         start.starts_with("true") && start != first_start
     };
+    // Also while the disk is full
+    let blocked = dir.join(format!("jobs-{}.partial", node.port));
+    std::fs::create_dir(&blocked).unwrap();
+    node.state.write().await.jobs_changed();
     std::process::Command::new("docker")
         .args(["kill", web_container().trim()])
         .output()
@@ -2780,6 +2946,11 @@ services:
         sleep(Duration::from_millis(500)).await;
     }
     assert!(restarted(), "Killed service was not restarted");
+    {
+        let s = node.state.read().await;
+        assert!(s.saved_version() < s.raft.data_version);
+    }
+    std::fs::remove_dir(&blocked).unwrap();
 
     let change = ChangeAppRequest {
         app_id: "test".to_string(),
@@ -3289,8 +3460,9 @@ async fn nodes_with_jobs_of_different_clusters_do_not_join() {
         run_raft_ticks(&[&node.state], &pool, Duration::from_millis(1200)).await;
         let mut s = node.state.write().await;
         submit_tasks_to_orchestrator(&mut s, job, vec![make_proto_task("a", vec![])]);
-        s.raft.bump_data_version();
-        s.save().unwrap();
+        s.jobs_changed();
+        drop(s);
+        save(&node.state).await.unwrap();
     }
     let known = |node: &TestNode, id: &str, port: u16| {
         let (state, peer) = (node.state.clone(), make_peer(id, port));
@@ -3987,7 +4159,7 @@ async fn nodes_without_a_reachable_address_do_not_join() {
     let mut peer = make_peer("A", a.port);
     peer.ip_address = "100.64.0.1".to_string();
     c.raft.add_peer(peer);
-    c.save().unwrap();
+    save(&RwLock::new(c)).await.unwrap();
     let refused = start("127.0.0.1").err().unwrap().to_string();
     assert!(start("100.64.0.3").is_ok());
 

@@ -1299,7 +1299,9 @@ fn leader_steps_down_only_without_majority() {
     elect_leader_3(&mut a, &mut b, &mut c);
     let old = Instant::now() - Duration::from_secs(5);
 
+    assert!(a.is_replaceable(Instant::now(), 3000));
     a.peers[0].last_seen = old;
+    assert!(!a.is_replaceable(Instant::now(), 3000));
     assert!(!a.step_down_without_quorum(Instant::now(), 3000));
     assert!(is_leader(&a));
 

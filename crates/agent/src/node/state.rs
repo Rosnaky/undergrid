@@ -6,16 +6,19 @@ use std::{
 };
 
 use mesh::undergrid::{
-    App, AppReport, CopySource, JobSnapshot, NodeCopies, NodeInfo, ReplicateJobsRequest,
+    App, AppReport, CopyInfo, CopySource, JobSnapshot, NodeCopies, NodeInfo, ReplicateJobsRequest,
     ResourceSnapshot,
 };
 use raft::{DataVersion, RaftNode, Role};
 use runtime::job::Job;
 use scheduler::NodeResources;
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::{Mutex, RwLock},
+    time::Instant,
+};
 
 use crate::{
-    apps::copies, config::DEFAULT_COPY_SPACE_GB, node::storage::Storage,
+    config::DEFAULT_COPY_SPACE_GB, defines::DISK_TIMEOUT, node::storage::Storage,
     orchestrator::Orchestrator, system::SystemSnapshot,
 };
 
@@ -48,8 +51,46 @@ pub struct NodeState {
     cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
-    storage: Option<Storage>,
+    storage: Option<Arc<Mutex<Storage>>>,
+    saved_term: u64,
+    saved_version: DataVersion,
+    pub saved_apps: Vec<App>,
+    pub unsaved_since: Option<Instant>, // since when nothing could be saved
     data_dir: PathBuf,
+}
+
+/// Must succeed before other nodes rely on the state. The disk can be slow, so the state is only
+/// locked to read what to write
+pub async fn save(state: &RwLock<NodeState>) -> io::Result<()> {
+    let Some(storage) = state.read().await.storage.clone() else {
+        state.write().await.complete_jobs();
+        return Ok(());
+    };
+    // Locked before the state is read, so that an older state never replaces a newer one
+    let mut storage = storage.lock_owned().await;
+    let (snapshot, term, version, apps) = {
+        let mut s = state.write().await;
+        s.complete_jobs();
+        s.unsaved_since.get_or_insert_with(Instant::now);
+        let snapshot = storage.snapshot(&s.raft, || s.jobs_request());
+        let version = s.raft.data_version;
+        let apps = (version != s.saved_version)
+            .then(|| s.orchestrator.apps.values().cloned().collect::<Vec<_>>());
+        (snapshot, s.raft.term, version, apps)
+    };
+    // The next save has to wait until the state knows about this one
+    let (result, _storage) = tokio::task::spawn_blocking(move || (storage.save(snapshot), storage))
+        .await
+        .map_err(io::Error::other)?;
+    result?;
+    let mut s = state.write().await;
+    s.unsaved_since = None;
+    s.saved_term = term;
+    s.saved_version = version;
+    if let Some(apps) = apps {
+        s.saved_apps = apps;
+    }
+    Ok(())
 }
 
 impl NodeState {
@@ -83,6 +124,10 @@ impl NodeState {
             raft: RaftNode::new(node_id.clone(), Vec::new()),
             orchestrator,
             storage: None,
+            saved_term: 0,
+            saved_version: DataVersion::default(),
+            saved_apps: Vec::new(),
+            unsaved_since: None,
             data_dir: std::env::temp_dir(),
         }
     }
@@ -115,9 +160,12 @@ impl NodeState {
                 .map(Job::try_from)
                 .collect::<Result<_, _>>()
                 .map_err(io::Error::other)?;
+            self.saved_apps = request.apps.clone();
             self.orchestrator.restore(jobs, request.apps);
         }
-        self.storage = Some(storage);
+        self.storage = Some(Arc::new(Mutex::new(storage)));
+        self.saved_term = self.raft.term;
+        self.saved_version = self.raft.data_version;
         self.data_dir = dir.to_path_buf();
         Ok(())
     }
@@ -146,9 +194,9 @@ impl NodeState {
     }
 
     /// Copies on online nodes, as far as they have told this leader
-    pub fn copy_sources(&self) -> Vec<CopySource> {
+    pub fn copy_sources(&self, own_copies: Vec<CopyInfo>) -> Vec<CopySource> {
         let own_id = &self.raft.node_id;
-        let own = (own_id, copies::list(&self.copies_dir()));
+        let own = (own_id, own_copies);
         let others = self.copies.nodes.iter();
         others
             .filter(|(id, _)| self.copies.term == self.raft.term && *id != own_id)
@@ -211,8 +259,15 @@ impl NodeState {
             .collect()
     }
 
-    /// Must succeed before other nodes rely on the state
-    pub fn save(&mut self) -> io::Result<()> {
+    /// Call after each change of the jobs or apps
+    pub fn jobs_changed(&mut self) -> DataVersion {
+        self.raft.bump_data_version();
+        self.complete_jobs();
+        self.raft.data_version
+    }
+
+    /// Fill in what other nodes need to know about the jobs and apps
+    fn complete_jobs(&mut self) {
         // The first job or app starts a cluster
         if self.cluster_id.is_none()
             && self.raft.data_version.index > 0
@@ -227,13 +282,23 @@ impl NodeState {
             }
         }
         self.orchestrator.apps = apps;
-        // Taken out so that the jobs can be read
-        let Some(mut storage) = self.storage.take() else {
-            return Ok(());
-        };
-        let result = storage.save(&self.raft, || self.jobs_request());
-        self.storage = Some(storage);
-        result
+    }
+
+    pub fn is_disk_broken(&self) -> bool {
+        self.unsaved_since
+            .is_some_and(|since| since.elapsed() > DISK_TIMEOUT)
+    }
+
+    pub fn is_term_saved(&self) -> bool {
+        self.storage.is_none() || self.saved_term >= self.raft.term
+    }
+
+    /// Version of the jobs that is still there after a crash
+    pub fn saved_version(&self) -> DataVersion {
+        match self.storage {
+            Some(_) => self.saved_version,
+            None => self.raft.data_version,
+        }
     }
 
     pub fn jobs_request(&self) -> ReplicateJobsRequest {
