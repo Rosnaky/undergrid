@@ -2841,6 +2841,7 @@ async fn app_is_deployed_restarted_and_removed() {
         }
     });
     let apps = tokio::spawn(agent::apps::run_apps(node.state.clone(), test_token()));
+    let fence = tokio::spawn(agent::apps::stop_cut_off_apps(node.state.clone()));
     sleep(Duration::from_millis(1500)).await;
 
     let mut client = pool
@@ -2958,13 +2959,21 @@ services:
         node.state.write().await.raft.add_peer(make_peer(id, 1));
     }
     sleep(Duration::from_secs(4)).await;
-    let long_ago = std::time::SystemTime::now() - Duration::from_secs(121);
+    let secs = Duration::from_secs(121);
+    let long_ago = (
+        std::time::SystemTime::now() - secs,
+        tokio::time::Instant::now() - secs,
+    );
     node.state.write().await.last_synced = Some(long_ago);
+    // Also while its data is copied
+    let lock = node.state.write().await.app_lock("test");
+    let lock = lock.lock_owned().await;
     let deadline = Instant::now() + Duration::from_secs(40);
     while !web_container().is_empty() && Instant::now() < deadline {
         sleep(Duration::from_millis(500)).await;
     }
     assert!(web_container().is_empty(), "Runs although it is cut off");
+    drop(lock);
     for id in ["B", "C"] {
         node.state.write().await.raft.remove_peer(id);
     }
@@ -2998,6 +3007,7 @@ services:
     assert!(apps_left.into_inner().apps.is_empty());
 
     apps.abort();
+    fence.abort();
     ticks.abort();
     shutdown_node(node);
     std::fs::remove_dir_all(dir).unwrap();
@@ -4182,7 +4192,9 @@ async fn apps_are_listed_without_a_leader() {
 
 #[tokio::test]
 async fn apps_of_lost_nodes_start_elsewhere() {
-    use mesh::undergrid::{App, CopyInfo, NodeCopies};
+    use mesh::undergrid::{
+        App, CopyInfo, DeployAppRequest, NodeCopies, node_agent_server::NodeAgent,
+    };
     use std::{collections::HashMap, time::SystemTime};
 
     let a = start_node("A", allocate_port()).await;
@@ -4249,18 +4261,72 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         assert!(s.recoveries["empty"].contains("has a copy"));
     }
 
+    // The old node would not know a new setting
+    let request = DeployAppRequest {
+        app: Some(app("slow", Some(5))),
+        ..Default::default()
+    };
+    let refused = service.deploy_app(tonic::Request::new(request)).await;
+    let error = refused.unwrap().into_inner().error;
+    assert!(error.contains("offline"), "{}", error);
+
     // A node stops these apps before the others start them
     let mut s = other.state.write().await;
-    assert!(!s.is_cut_off(&app("auto", Some(3))));
-    s.last_synced = Some(SystemTime::now() - Duration::from_secs(130));
-    assert!(!s.is_cut_off(&app("auto", Some(3))), "Only two nodes");
+    let auto = app("auto", Some(3));
+    assert!(!s.is_cut_off(&auto));
+    let secs = Duration::from_secs;
+    let (clock, now) = (SystemTime::now(), tokio::time::Instant::now());
+    s.last_synced = Some((clock - secs(130), now - secs(130)));
+    assert!(!s.is_cut_off(&auto), "Only two nodes");
+    s.raft.last_day_of_three = agent::orchestrator::now_ms() / 86_400_000;
+    assert!(s.is_cut_off(&auto), "The third node is asleep");
+    s.raft.last_day_of_three = 0;
     s.raft.add_peer(make_peer("C", 1));
-    assert!(s.is_cut_off(&app("auto", Some(3))));
+    assert!(s.is_cut_off(&auto));
     assert!(!s.is_cut_off(&app("auto", Some(4))));
     assert!(!s.is_cut_off(&app("auto", None)));
+    // The clock was set back
+    s.last_synced = Some((clock + secs(1000), now - secs(130)));
+    assert!(s.is_cut_off(&auto));
+    // The first message after sleep could be from before
+    s.last_synced = Some((clock - secs(130), now));
+    s.record_contact();
+    assert!(s.is_cut_off(&auto));
+    sleep(Duration::from_millis(2100)).await;
+    s.record_contact();
+    assert!(!s.is_cut_off(&auto));
+    // After a restart
     s.last_synced = None;
-    assert!(s.is_cut_off(&app("auto", Some(1000))));
+    assert!(!s.is_cut_off(&auto));
+    s.started_at = now - secs(61);
+    assert!(s.is_cut_off(&auto));
     drop(s);
+
+    // Contact with less than the majority does not count
+    {
+        let mut s = leader.state.write().await;
+        s.raft.add_peer(make_peer("C", 1));
+        s.raft.add_peer(make_peer("D", 1));
+        s.last_synced = None;
+    }
+    agent::node::runner::handle_raft_tick(&leader.state, &pool).await;
+    assert!(leader.state.read().await.last_synced.is_none());
+
+    let dir = temp_dir();
+    let port = other.port;
+    let mut s = other.state.write().await;
+    s.load(&dir).unwrap();
+    s.record_contact();
+    drop(s);
+    agent::node::state::save(&other.state).await.unwrap();
+    let restarted = start_node("B", allocate_port()).await;
+    let mut s = restarted.state.write().await;
+    s.port = port;
+    s.load(&dir).unwrap();
+    assert!(s.raft.last_day_of_three > 0);
+    drop(s);
+    shutdown_node(restarted);
+    std::fs::remove_dir_all(dir).unwrap();
 
     shutdown_node(a);
     shutdown_node(b);

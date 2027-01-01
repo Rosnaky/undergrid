@@ -23,6 +23,8 @@ struct SavedPeer {
 struct SavedRaft {
     term: u64,
     voted_for: Option<String>,
+    #[serde(default)]
+    last_day_of_three: u64,
     peers: Vec<SavedPeer>,
 }
 
@@ -31,6 +33,7 @@ impl From<&RaftNode> for SavedRaft {
         Self {
             term: raft.term,
             voted_for: raft.voted_for.clone(),
+            last_day_of_three: raft.last_day_of_three,
             peers: raft
                 .peers
                 .iter()
@@ -88,6 +91,7 @@ impl Storage {
 
         raft.term = saved.term.max(version.term);
         raft.voted_for = saved.voted_for.clone();
+        raft.last_day_of_three = saved.last_day_of_three;
         raft.data_version = version;
         for p in &saved.peers {
             raft.add_peer(Peer {

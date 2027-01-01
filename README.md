@@ -222,7 +222,9 @@ auto_recover_minutes = 10
 ```
 The minimum is 3. Changes since the copy are lost, so choose more than a reboot takes. `app status` shows when it starts, or why it cannot.
 
-So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. This needs at least 3 nodes, and all of them have to run a version that knows the setting.
+The setting cannot be added or lowered while the node of the app is offline.
+
+So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. A machine that wakes up from sleep can run them for a few more seconds. This needs at least 3 nodes, and all of them have to run a version that knows the setting. A third node that is off still counts for a day.
 
 If a node cannot bring the data back, for example because of such old volumes, `app status` says why. Pick another node with `app move`.
 

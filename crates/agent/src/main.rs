@@ -5,7 +5,7 @@ use std::{
 };
 
 use agent::{
-    apps::run_apps,
+    apps::{run_apps, stop_cut_off_apps},
     client::{client_pool::ClientPool, send_heartbeat},
     config::NodeConfig,
     defines::MAX_MESSAGE_BYTES,
@@ -179,6 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     rejoin_without_leader(Arc::clone(&state), Arc::clone(&client_pool));
 
     tokio::spawn(run_apps(Arc::clone(&state), token));
+    tokio::spawn(stop_cut_off_apps(Arc::clone(&state)));
 
     // Run raft separately so that dispatches do not block it
     let raft_state = Arc::clone(&state);

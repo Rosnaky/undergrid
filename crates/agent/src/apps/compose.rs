@@ -88,6 +88,11 @@ impl Compose {
         self.without_config(&["stop"]).await.map(|_| ())
     }
 
+    /// Does not wait for services that take long to stop
+    pub async fn stop_quickly(&self) -> Result<(), String> {
+        self.without_config(&["stop", "-t", "10"]).await.map(|_| ())
+    }
+
     pub async fn pause(&self) -> Result<(), String> {
         self.without_config(&["pause"]).await.map(|_| ())
     }

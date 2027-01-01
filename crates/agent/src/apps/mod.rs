@@ -21,17 +21,16 @@ use tokio::{sync::RwLock, task::JoinSet};
 
 use crate::{
     apps::{compose::Compose, data::AppData},
+    defines::SYNC_TIMEOUT_SECS,
     node::state::NodeState,
 };
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+const FENCE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Healthy for this long means that the last restart helped
 const RECOVERED: Duration = Duration::from_secs(600);
-
-/// Time to find the cluster after a restart, since an app may have moved
-const SYNC_TIMEOUT_SECS: u64 = 60;
 
 struct Retry {
     deployment: String,
@@ -206,6 +205,36 @@ pub async fn check(token: &Token, root: &Path, app: &App) -> Result<(), String> 
 
 pub async fn logs(root: &Path, port: u16, id: &str, service: &str) -> Result<String, String> {
     compose(root, port, id).logs(service).await
+}
+
+/// Stop cut off apps in time, even while they are deployed or their data is copied
+pub async fn stop_cut_off_apps(state: Arc<RwLock<NodeState>>) {
+    let mut stopped: HashSet<String> = HashSet::new();
+    loop {
+        tokio::time::sleep(FENCE_INTERVAL).await;
+        let (root, port, ids) = {
+            let s = state.read().await;
+            let apps = s.orchestrator.apps.values();
+            let apps = apps.filter(|a| a.node_id == s.raft.node_id && s.is_cut_off(a));
+            let ids: HashSet<String> = apps.map(|a| a.id.clone()).collect();
+            (s.apps_dir(), s.port, ids)
+        };
+        let mut tasks = JoinSet::new();
+        for id in &ids {
+            if !stopped.contains(id) {
+                tracing::warn!(app = %id, "Lost contact with the majority, stopping app");
+            }
+            let compose = compose(&root, port, id);
+            let id = id.clone();
+            tasks.spawn(async move {
+                if let Err(e) = compose.stop_quickly().await {
+                    tracing::warn!(app = %id, "Could not stop app: {}", e);
+                }
+            });
+        }
+        tasks.join_all().await;
+        stopped = ids;
+    }
 }
 
 /// Keep the apps of this node running

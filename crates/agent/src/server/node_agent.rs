@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use mesh::undergrid::{
@@ -390,7 +390,7 @@ impl NodeAgent for NodeAgentService {
                 .data_version
                 .is_some_and(|v| state.raft.data_version >= v.into())
             {
-                state.last_synced = Some(SystemTime::now());
+                state.record_contact();
             }
             if !req.members.is_empty() {
                 state
@@ -451,7 +451,7 @@ impl NodeAgent for NodeAgentService {
             state.raft.data_version = version;
         }
         if from_leader && state.raft.data_version >= version {
-            state.last_synced = Some(SystemTime::now());
+            state.record_contact();
         }
         drop(state);
         save(&self.state).await.map_err(save_failed)?;
@@ -887,6 +887,21 @@ impl NodeAgent for NodeAgentService {
         let app = req
             .app
             .ok_or_else(|| Status::invalid_argument("Missing app"))?;
+        {
+            let s = self.state.read().await;
+            let old = s.orchestrator.apps.get(&app.id);
+            if let Some(old) = old.filter(|a| !a.node_id.is_empty() && !s.is_reachable(&a.node_id))
+                && let Some(minutes) = app.auto_recover_minutes
+                && old.auto_recover_minutes.is_none_or(|old| minutes < old)
+            {
+                let error = "The node of this app is offline and would not stop it in time, \
+                             so auto_recover_minutes cannot be added or lowered. Move the app first";
+                return Ok(Response::new(ChangeAppResponse {
+                    accepted: false,
+                    error: error.to_string(),
+                }));
+            }
+        }
         let dir = self.state.read().await.apps_dir();
         if let Err(error) = apps::check(self.client_pool.token(), &dir, &app).await {
             return Ok(Response::new(ChangeAppResponse {

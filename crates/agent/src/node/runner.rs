@@ -1,6 +1,6 @@
 use std::{
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use mesh::undergrid::{App, AppendEntriesRequest, MoveAppRequest};
@@ -186,7 +186,7 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
         {
             let mut s = state.write().await;
             if matches!(s.raft.role, Role::Leader) && reached >= s.raft.quorum() {
-                s.last_synced = Some(SystemTime::now());
+                s.record_contact();
             }
         }
 
