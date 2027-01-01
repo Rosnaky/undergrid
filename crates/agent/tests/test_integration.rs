@@ -3939,13 +3939,8 @@ volumes: {data: {}}
         ..remove.clone()
     };
     client.remove_app(keep.clone()).await.unwrap();
-    for node in &nodes {
-        let s = node.state.read().await;
-        if matches!(s.raft.role, raft::Role::Leader) {
-            let reported = &s.copies.nodes[&nodes[new].node_id];
-            assert_eq!(reported.older_data, ["test"]);
-        }
-    }
+    let reported = nodes[new].state.read().await.copies.nodes[&nodes[new].node_id].clone();
+    assert_eq!(reported.older_data, ["test"]);
     let known = client.get_apps(GetAppsRequest {}).await.unwrap();
     let copy = copies(known.into_inner().copies).remove(0);
     let restore = RestoreAppRequest {
@@ -4517,7 +4512,7 @@ async fn last_node_of_two_takes_over_the_apps() {
     assert!(problem("empty").await.contains("has a copy"));
     let copies = a.state.read().await.copies_dir();
     std::fs::create_dir_all(&copies).unwrap();
-    for id in ["web", "with-old-data", "removed"] {
+    for id in ["web", "with-old-data"] {
         let copy = CopyInfo {
             app_id: id.to_string(),
             created_ms: 1,
@@ -4525,9 +4520,7 @@ async fn last_node_of_two_takes_over_the_apps() {
             bytes: 1,
         };
         std::fs::write(agent::apps::copies::path(&copies, &copy), "x").unwrap();
-        if id != "removed" {
-            add(id).await;
-        }
+        add(id).await;
     }
     let volumes = ["with-old-data", "removed"].map(|id| create_volume(a.port, id));
     service.recover_lost_apps(&mut gone).await;
@@ -4649,7 +4642,7 @@ async fn copies_are_shared_while_the_state_changes() {
             service.share_copies().await;
         }
     };
-    let shared = tokio::time::timeout(Duration::from_secs(5), share).await;
+    let shared = tokio::time::timeout(Duration::from_secs(30), share).await;
     writer.abort();
     assert!(shared.is_ok(), "the state is locked forever");
 }

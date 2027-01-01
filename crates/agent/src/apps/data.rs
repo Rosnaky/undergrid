@@ -239,18 +239,15 @@ pub fn older_data(volume: &str) -> String {
     )
 }
 
-/// The apps for which `make_room` would refuse, all of them if Docker does not answer
-pub async fn refused(root: &Path, port: u16, mut ids: Vec<String>) -> Vec<String> {
-    if ids.is_empty() {
-        return ids;
-    }
-    if let Ok(projects) = volume_projects().await {
-        ids.retain(|id| {
-            let data = AppData::new(root, port, id);
-            data.spare().is_none() && projects.contains(data.compose.project())
-        });
-    }
-    ids
+/// Apps with volumes on this node for which `make_room` would refuse
+pub async fn with_older_data(root: &Path, port: u16) -> Result<Vec<String>, String> {
+    let prefix = super::compose(root, port, "");
+    let projects = volume_projects().await?;
+    let ids = projects
+        .iter()
+        .filter_map(|p| p.strip_prefix(prefix.project()))
+        .filter(|id| AppData::new(root, port, id).spare().is_none());
+    Ok(ids.map(str::to_string).collect())
 }
 
 /// Apps with a spare copy that is at least this old
