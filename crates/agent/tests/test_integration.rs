@@ -4207,7 +4207,7 @@ async fn apps_are_listed_without_a_leader() {
 
 #[tokio::test]
 async fn apps_of_lost_nodes_start_elsewhere() {
-    use mesh::undergrid::{App, CopyInfo, NodeCopies};
+    use mesh::undergrid::{App, AppReport, CopyInfo, NodeCopies, Restore};
     use std::{collections::HashMap, time::SystemTime};
 
     let a = start_node("A", allocate_port()).await;
@@ -4290,6 +4290,44 @@ async fn apps_of_lost_nodes_start_elsewhere() {
     {
         let s = leader.state.read().await;
         assert_ne!(s.orchestrator.apps["blocked"].node_id, other.node_id);
+    }
+
+    // A failing app from a copy only moves to a node that reported no old volumes of it
+    {
+        let mut s = leader.state.write().await;
+        let failing = App {
+            node_id: leader.node_id.clone(),
+            restore: Some(Restore { id: 1, taken_ms: 5 }),
+            ..app("failing", None)
+        };
+        let report = AppReport {
+            app_id: failing.id.clone(),
+            node_id: failing.node_id.clone(),
+            failing: true,
+            ..Default::default()
+        };
+        s.app_reports.insert(failing.id.clone(), report);
+        s.orchestrator.apps.insert(failing.id.clone(), failing);
+    }
+    let with_old_data = NodeCopies {
+        older_data: vec!["failing".to_string()],
+        ..Default::default()
+    };
+    for (report, moves) in [
+        (None, false),
+        (Some(with_old_data), false),
+        (Some(NodeCopies::default()), true),
+    ] {
+        let mut s = leader.state.write().await;
+        s.copies.term = s.raft.term;
+        s.copies.nodes.remove(&other.node_id);
+        if let Some(report) = report {
+            s.copies.nodes.insert(other.node_id.clone(), report);
+        }
+        drop(s);
+        agent::node::runner::handle_orchestrator_tick(&leader.state, &pool).await;
+        let s = leader.state.read().await;
+        assert_eq!(s.moving_apps.contains("failing"), moves);
     }
 
     for minutes in [0, 2, 3] {

@@ -325,9 +325,12 @@ impl NodeState {
 
     /// Whether all online nodes have told this leader about their copies
     pub fn knows_all_copies(&self) -> bool {
-        self.raft.peers.iter().all(|p| {
-            self.copies.term == self.raft.term && self.copies.nodes.contains_key(&p.node_id)
-        })
+        let mut peers = self.raft.peers.iter();
+        peers.all(|p| self.knows_copies_of(&p.node_id))
+    }
+
+    pub fn knows_copies_of(&self, node_id: &str) -> bool {
+        self.copies.term == self.raft.term && self.copies.nodes.contains_key(node_id)
     }
 
     /// Whether a node refuses the data of an app because of old volumes

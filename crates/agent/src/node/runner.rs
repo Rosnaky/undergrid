@@ -255,7 +255,11 @@ fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, po
         let mut nodes = s.free_resources();
         nodes.retain(|n| {
             let key = (app.id.clone(), n.node_id.clone());
-            !s.refused_moves.contains_key(&key) && !s.has_older_data(&n.node_id, &app.id)
+            // A node that is back may still have the volumes from before the copy was used
+            let is_known = app.restore.is_none() || s.knows_copies_of(&n.node_id);
+            is_known
+                && !s.refused_moves.contains_key(&key)
+                && !s.has_older_data(&n.node_id, &app.id)
         });
         let (Some(addr), Some(target)) = (addr, s.orchestrator.find_other_node(&app, &nodes))
         else {
