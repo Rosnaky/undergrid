@@ -118,7 +118,10 @@ fn show_app(
             *clicked = Some(Clicked::Start(app.id.clone()));
         }
         if !app.node_id.is_empty() {
-            let others: Vec<_> = nodes.iter().filter(|n| **n != status.hostname).collect();
+            // A machine that was set up again has the same name
+            let others = nodes.iter();
+            let others = others.filter(|n| !status.online || **n != status.hostname);
+            let others: Vec<_> = others.collect();
             ui.add_enabled_ui(!others.is_empty(), |ui| {
                 ui.menu_button("Move to", |ui| {
                     for node in others {

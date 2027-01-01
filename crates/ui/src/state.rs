@@ -632,7 +632,7 @@ mod tests {
             },
             version: version.map(String::from),
         };
-        snapshot.nodes = vec![node("a", "laptop", None), node("b", "desktop", Some("1"))];
+        snapshot.nodes = vec![node("a", "laptop", None), node("b", "laptop", Some("1"))];
         snapshot.apps.copies = vec![CopySource {
             copy: Some(CopyInfo {
                 app_id: "pineventory".to_string(),
@@ -643,10 +643,10 @@ mod tests {
         window.run_steps(2);
         window.get_by_label_contains("Move to").click();
         window.run_steps(3);
-        window.get_by_label("desktop").click();
+        window.get_by_label("laptop").click();
         window.run_steps(3);
         let question = window.state().question.as_ref().unwrap();
-        assert_eq!(question.title, "Move pineventory to desktop?");
+        assert_eq!(question.title, "Move pineventory to laptop?");
         assert!(question.text.contains("removed from the cluster"));
         window.get_by_label("Move").click();
         window.run_steps(3);
