@@ -643,36 +643,44 @@ impl NodeAgentService {
                 recoveries.insert(app.id, format!("starts on another node in {} min", minutes));
                 continue;
             }
-            let request = RestoreAppRequest {
-                app_id: app.id.clone(),
-                ..Default::default()
-            };
-            let result = match &pair {
-                Some(peer) => self.leave_pair(peer, &app).await,
-                None => Ok(()),
-            };
-            if result.is_ok() {
-                pair = None;
-            }
-            let error = match result {
-                Ok(()) => match self.bring_back(request).await {
-                    Ok(response) => response.into_inner().error,
-                    Err(e) => message(e),
-                },
-                Err(e) => e,
-            };
-            if error.is_empty() {
-                tracing::warn!(app = %app.id, "Node is gone, app starts on another one");
-            } else {
-                let error = format!("cannot start on another node: {}", error);
-                recoveries.insert(app.id, error);
+            match self.recover(&app, &mut pair).await {
+                Ok(()) => {
+                    tracing::warn!(app = %app.id, "Node is gone, app starts on another one");
+                }
+                Err(e) => {
+                    recoveries.insert(app.id, format!("cannot start on another node: {}", e));
+                }
             }
         }
         self.state.write().await.recoveries = recoveries;
     }
 
+    async fn recover(&self, app: &App, pair: &mut Option<String>) -> Result<(), String> {
+        let is_alone = pair.is_some() || self.state.read().await.raft.peers.is_empty();
+        if is_alone {
+            // No other node could take the app, so leave it to the old one
+            self.app_data(&app.id).await.check_room().await?;
+        }
+        if let Some(peer) = pair {
+            self.leave_pair(peer, app).await?;
+            *pair = None;
+        }
+        let request = RestoreAppRequest {
+            app_id: app.id.clone(),
+            ..Default::default()
+        };
+        let error = match self.bring_back(request).await {
+            Ok(response) => response.into_inner().error,
+            Err(e) => message(e),
+        };
+        if error.is_empty() { Ok(()) } else { Err(error) }
+    }
+
     /// Remove the only other node and become the leader, if this one can run the app
     async fn leave_pair(&self, peer: &str, app: &App) -> Result<(), String> {
+        if !self.state.read().await.was_awake() {
+            return Err("This node was off or asleep and may not know the newest apps".to_string());
+        }
         if self.newest_copy(app).await.is_none() {
             return Err("No online machine has a copy of this app".to_string());
         }

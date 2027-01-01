@@ -29,6 +29,9 @@ use crate::{
 /// Longer than QUORUM_TIMEOUT_MS and than handling the messages from before a sleep
 const WAKE_DELAY: Duration = Duration::from_secs(4);
 
+/// A node that slept for longer does not take over the apps of the other one
+const MAX_SLEEP: Duration = Duration::from_secs(5 * 60);
+
 fn today() -> u64 {
     now_ms() / (24 * 60 * 60 * 1000)
 }
@@ -255,6 +258,15 @@ impl NodeState {
         // The clock can be set back, but only it notices when a virtual machine like WSL slept
         let (time, instant) = self.last_synced?;
         Some(instant.elapsed().max(time.elapsed().unwrap_or_default()))
+    }
+
+    /// Whether this node was running since its last contact. Otherwise it may have missed
+    /// newer apps
+    pub fn was_awake(&self) -> bool {
+        self.last_synced.is_some_and(|(time, instant)| {
+            let slept = time.elapsed().unwrap_or_default();
+            slept.saturating_sub(instant.elapsed()) < MAX_SLEEP
+        })
     }
 
     /// Whether a message of the leader counts as contact. After a longer time without it,

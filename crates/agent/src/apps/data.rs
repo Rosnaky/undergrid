@@ -197,6 +197,14 @@ impl AppData {
         if self.spare().is_some() {
             self.remove_volumes().await?;
         }
+        self.check_room().await
+    }
+
+    /// Whether `make_room` would refuse
+    pub async fn check_room(&self) -> Result<(), String> {
+        if self.spare().is_some() {
+            return Ok(());
+        }
         match self.volumes().await?.into_values().next() {
             Some(volume) => Err(older_data(&volume)),
             None => Ok(()),

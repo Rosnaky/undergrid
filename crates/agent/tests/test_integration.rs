@@ -3337,18 +3337,23 @@ volumes: {data: {}}
     }
 }
 
-// Needs Docker, which would block the heartbeats on a single thread
-#[tokio::test(flavor = "multi_thread")]
-async fn volumes_of_an_older_app_are_not_reused() {
-    let dir = temp_dir();
-    let port = allocate_port();
-    let volume = format!("undergrid-{}-test_data", port);
-    let project = format!("com.docker.compose.project=undergrid-{}-test", port);
+fn create_volume(port: u16, app: &str) -> String {
+    let volume = format!("undergrid-{}-{}_data", port, app);
+    let project = format!("com.docker.compose.project=undergrid-{}-{}", port, app);
     std::process::Command::new("docker")
         .args(["volume", "create", "--label", &project, "--label"])
         .args(["com.docker.compose.volume=data", &volume])
         .output()
         .unwrap();
+    volume
+}
+
+// Needs Docker, which would block the heartbeats on a single thread
+#[tokio::test(flavor = "multi_thread")]
+async fn volumes_of_an_older_app_are_not_reused() {
+    let dir = temp_dir();
+    let port = allocate_port();
+    let volume = create_volume(port, "test");
     let app = |created_ms| mesh::undergrid::App {
         id: "test".to_string(),
         created_ms,
@@ -4387,7 +4392,8 @@ async fn reports_of_moved_apps_are_forgotten() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[tokio::test]
+// Needs Docker, which would block the heartbeats on a single thread
+#[tokio::test(flavor = "multi_thread")]
 async fn last_node_of_two_takes_over_the_apps() {
     use mesh::undergrid::{App, CopyInfo};
     use std::collections::HashMap;
@@ -4427,21 +4433,30 @@ async fn last_node_of_two_takes_over_the_apps() {
     a.state.write().await.raft.last_day_of_three = today - 2;
     gone.insert("B".to_string(), long_ago);
 
+    // After a restart this node may not know the newest apps
+    service.recover_lost_apps(&mut gone).await;
+    assert!(problem("empty").await.contains("off or asleep"));
+    a.state.write().await.record_contact();
+
     // The other node stays if nothing can be recovered
     service.recover_lost_apps(&mut gone).await;
     assert!(problem("empty").await.contains("has a copy"));
     let copies = a.state.read().await.copies_dir();
     std::fs::create_dir_all(&copies).unwrap();
-    let copy = CopyInfo {
-        app_id: "web".to_string(),
-        created_ms: 1,
-        taken_ms: 5,
-        bytes: 1,
-    };
-    std::fs::write(agent::apps::copies::path(&copies, &copy), "x").unwrap();
-    add("web").await;
+    for id in ["web", "with-old-data"] {
+        let copy = CopyInfo {
+            app_id: id.to_string(),
+            created_ms: 1,
+            taken_ms: 5,
+            bytes: 1,
+        };
+        std::fs::write(agent::apps::copies::path(&copies, &copy), "x").unwrap();
+        add(id).await;
+    }
+    let volume = create_volume(a.port, "with-old-data");
     service.recover_lost_apps(&mut gone).await;
     assert!(problem("web").await.contains("still running"));
+    assert!(problem("with-old-data").await.contains("older data"));
     assert_eq!(a.state.read().await.raft.peers.len(), 1);
 
     let port = b.port;
@@ -4454,9 +4469,14 @@ async fn last_node_of_two_takes_over_the_apps() {
         let s = a.state.read().await;
         assert!(s.raft.peers.is_empty(), "{:?}", s.recoveries);
         assert_eq!(s.orchestrator.apps["web"].node_id, "A");
-        assert_eq!(s.orchestrator.apps["empty"].node_id, "B");
+        for id in ["empty", "with-old-data"] {
+            assert_eq!(s.orchestrator.apps[id].node_id, "B");
+        }
         assert!(!s.recoveries.contains_key("web"));
     }
+
+    let mut docker = std::process::Command::new("docker");
+    docker.args(["volume", "rm", &volume]).output().unwrap();
 
     // Without mDNS and Tailscale
     let b = start_node("B", port).await;
