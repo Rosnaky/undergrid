@@ -168,8 +168,8 @@ impl NodeAgentService {
             self.placed_app(&req.app_id).await?;
         }
         let is_failing = (self.state.read().await).is_failing(&app.id, &app.node_id);
-        // A failing app may never have started
-        if !is_failing && !is_restoring {
+        // These may never have started with the current settings
+        if !is_failing && !app.needs_move && !is_restoring {
             self.own_app(&req.app_id).await?;
         }
         let (target_id, addr) = {

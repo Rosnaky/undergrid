@@ -3068,6 +3068,70 @@ fn push_request(
     )
 }
 
+#[tokio::test]
+async fn apps_move_if_new_limits_do_not_fit() {
+    use mesh::undergrid::App;
+
+    let node = start_node("A", allocate_port()).await;
+    let other = start_node("B", allocate_port()).await;
+    wire_peers(&[&node, &other]).await;
+    // 4 cores, 8 MB of memory with 6 MB free
+    set_fake_resources(&node.state).await;
+    let app = |id: &str, node_id: &str, cpu_cores, memory_bytes| App {
+        id: id.to_string(),
+        node_id: node_id.to_string(),
+        cpu_cores,
+        memory_bytes,
+        disk_bytes: 1,
+        running: true,
+        ..Default::default()
+    };
+    let mut s = node.state.write().await;
+    for a in [
+        app("x", "A", 1.0, 1_000_000),
+        app("neighbour", "A", 2.0, 1_000_000),
+        app("away", "gone", 1.0, 1),
+        app("waiting", "", 1.0, 1),
+    ] {
+        s.orchestrator.apps.insert(a.id.clone(), a);
+    }
+    assert_eq!(s.needs_move(&app("new", "", 9.0, 1)), Ok(false));
+    assert_eq!(s.needs_move(&app("waiting", "", 9.0, 1)), Ok(false));
+    assert_eq!(s.needs_move(&app("away", "", 1.0, 1)), Ok(false));
+    assert!(s.needs_move(&app("away", "", 1.1, 1)).is_err());
+
+    assert_eq!(s.needs_move(&app("x", "", 2.0, 1_000_000)), Ok(false));
+    assert_eq!(s.needs_move(&app("x", "", 2.1, 1_000_000)), Ok(true));
+    assert!(s.needs_move(&app("x", "", 4.1, 1_000_000)).is_err());
+    // Its own memory is free as well
+    assert_eq!(s.needs_move(&app("x", "", 1.0, 7_000_000)), Ok(false));
+    assert!(s.needs_move(&app("x", "", 1.0, 7_000_001)).is_err());
+    let with_gpu = App {
+        gpu: true,
+        ..app("x", "", 1.0, 1_000_000)
+    };
+    assert!(s.needs_move(&with_gpu).is_err());
+    s.peer_resources.get_mut("B").unwrap().gpu = true;
+    assert_eq!(s.needs_move(&with_gpu), Ok(true));
+
+    // It still has to move after another deploy, unless that lowers the limits
+    let waiting = App {
+        needs_move: true,
+        ..app("x", "A", 3.0, 1_000_000)
+    };
+    s.orchestrator.apps.insert("x".to_string(), waiting);
+    assert_eq!(s.needs_move(&app("x", "", 3.0, 1_000_000)), Ok(true));
+    assert_eq!(s.needs_move(&app("x", "", 2.5, 1_000_000)), Ok(true));
+    assert_eq!(s.needs_move(&app("x", "", 1.0, 1_000_000)), Ok(false));
+
+    s.raft.role = raft::Role::Leader;
+    drop(s);
+    let pool = ClientPool::new(test_token());
+    agent::node::runner::handle_orchestrator_tick(&node.state, &pool).await;
+    let s = node.state.read().await;
+    assert_eq!(s.moving_apps.iter().collect::<Vec<_>>(), ["x"]);
+}
+
 // Needs Docker, which would block the heartbeats on a single thread
 #[tokio::test(flavor = "multi_thread")]
 async fn app_moves_with_its_data() {
@@ -3309,6 +3373,47 @@ volumes: {data: {}}
         .unwrap();
     assert!(tar.starts_with(b"./"));
     assert!(!is_running(old));
+
+    // New limits that its node cannot fulfill move it with its data
+    for node in &nodes {
+        let mut guard = node.state.write().await;
+        let s = &mut *guard;
+        let snapshot = match s.raft.node_id == nodes[old].node_id {
+            true => s.last_snapshot.as_mut(),
+            false => s.peer_resources.get_mut(&nodes[old].node_id),
+        };
+        snapshot.unwrap().cpu.cpu_cores = 1;
+    }
+    let mut error = String::new();
+    for cpu_cores in [5.0, 2.0] {
+        for _ in 0..10 {
+            let request = DeployAppRequest {
+                app: Some(App {
+                    cpu_cores,
+                    ..app.clone()
+                }),
+                ..Default::default()
+            };
+            error = match client.deploy_app(request).await {
+                Ok(response) => response.into_inner().error,
+                Err(e) => e.to_string(),
+            };
+            if error.is_empty() || error.contains("no other node") {
+                break;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+        if cpu_cores == 5.0 {
+            assert!(error.contains("no other node"), "{}", error);
+            assert_eq!(place().await.cpu_cores, 0.1);
+        }
+    }
+    assert_eq!(error, "");
+    wait_until(&|| is_deployed(new) && is_running(new) && !is_running(old)).await;
+    let moved = place().await;
+    assert_eq!(moved.node_id, nodes[new].node_id);
+    assert!(!moved.needs_move && moved.failed_nodes.is_empty());
+    assert_eq!(in_volume(&volume(new), files), expected);
 
     // Docker could still be starting containers
     let mut locks = vec![];

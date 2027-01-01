@@ -233,39 +233,31 @@ async fn send_jobs_to_followers(state: &Arc<RwLock<NodeState>>, pool: &ClientPoo
     }
 }
 
-/// Move apps that do not recover to another node, together with their data
-fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, pool: &ClientPool) {
+/// Move apps that do not recover or have no room to another node, together with their data
+fn reschedule_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, pool: &ClientPool) {
     s.refused_moves
         .retain(|_, at| at.elapsed() < REFUSED_MOVE_DELAY);
-    let failing: Vec<App> = s
+    let to_move: Vec<App> = s
         .orchestrator
         .apps
         .values()
         .filter(|app| {
-            app.running && !s.moving_apps.contains(&app.id) && s.is_failing(&app.id, &app.node_id)
+            app.running
+                && !s.moving_apps.contains(&app.id)
+                && (app.needs_move || s.is_failing(&app.id, &app.node_id))
         })
         .cloned()
         .collect();
-    for app in failing {
+    for app in to_move {
         let addr = if app.node_id == s.raft.node_id {
             Some(format!("http://{}:{}", s.bind_address, s.port))
         } else {
             s.raft.get_peer_addr(&app.node_id)
         };
-        let mut nodes = s.free_resources();
-        nodes.retain(|n| {
-            let key = (app.id.clone(), n.node_id.clone());
-            // A node that is back may still have the volumes from before the copy was used
-            let is_known = app.restore.is_none() || s.knows_copies_of(&n.node_id);
-            is_known
-                && !s.refused_moves.contains_key(&key)
-                && !s.has_older_data(&n.node_id, &app.id)
-        });
-        let (Some(addr), Some(target)) = (addr, s.orchestrator.find_other_node(&app, &nodes))
-        else {
+        let (Some(addr), Some(target)) = (addr, s.other_node(&app)) else {
             continue;
         };
-        tracing::warn!(app = %app.id, from = %app.node_id, to = %target, "App keeps failing, moving it");
+        tracing::warn!(app = %app.id, from = %app.node_id, to = %target, "App cannot stay on its node, moving it");
         s.moving_apps.insert(app.id.clone());
         let (state, pool) = (Arc::clone(state), pool.clone());
         tokio::spawn(async move {
@@ -339,7 +331,7 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
             s.jobs_changed();
         }
 
-        reschedule_failing_apps(state, s, pool);
+        reschedule_apps(state, s, pool);
 
         all_dispatches
     };

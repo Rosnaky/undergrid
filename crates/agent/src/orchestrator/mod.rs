@@ -315,6 +315,7 @@ impl Orchestrator {
         app.node_id = req.to_node_id.clone();
         app.restore = req.restore;
         app.empty = false;
+        app.needs_move = false;
         Ok(())
     }
 
@@ -342,6 +343,7 @@ impl Orchestrator {
                 "No online node has enough free CPU, memory, disk or a GPU".to_string(),
             )
         })?;
+        app.needs_move = false;
         self.apps.insert(app.id.clone(), app);
         Ok(())
     }
@@ -377,7 +379,7 @@ impl Orchestrator {
         !assignments.is_empty()
     }
 
-    /// Another node for an app that keeps failing on its current one
+    /// Another node for an app that cannot stay on its current one
     pub fn find_other_node(&self, app: &App, nodes: &[NodeResources]) -> Option<String> {
         let failed_lately = |id: &str| {
             let at = app.failed_nodes.get(id);
@@ -430,7 +432,8 @@ impl Orchestrator {
 
     /// CPU, memory and disk used by running tasks per node
     /// shortcut: running services are not counted, fix when the CLI can submit them
-    pub fn reserved_resources(&self) -> HashMap<&str, (f64, u64, u64)> {
+    /// `without` is an app that does not count
+    pub fn reserved_resources(&self, without: Option<&str>) -> HashMap<&str, (f64, u64, u64)> {
         let mut reserved: HashMap<&str, (f64, u64, u64)> = HashMap::new();
         for task in self.jobs.values().flat_map(|j| j.spec.tasks.values()) {
             if let TaskState::Running { node_id, .. } = &task.state {
@@ -441,7 +444,8 @@ impl Orchestrator {
             }
         }
         // Stopped apps can start at any time
-        for app in self.apps.values() {
+        let apps = self.apps.values();
+        for app in apps.filter(|a| Some(a.id.as_str()) != without) {
             let node = reserved.entry(&app.node_id).or_default();
             node.0 += app.cpu_cores;
             node.1 = node.1.saturating_add(app.memory_bytes);

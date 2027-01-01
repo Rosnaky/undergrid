@@ -335,6 +335,10 @@ fn ask_to_save(state: &mut State, changed: &[String]) {
                  Change the user or password in the database as well, \
                  or the app cannot log in anymore.";
     }
+    if changed.iter().any(|path| path == "undergrid.toml") {
+        text += "\n\nIf its machine does not have enough room for new limits, the app moves to \
+                 another one with its data. If none can take it, nothing changes.";
+    }
     let app = page.id.clone();
     state.ask(
         format!("Save the settings of {}?", app),

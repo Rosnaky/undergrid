@@ -124,7 +124,7 @@ fn apply_changes(app: App, old: &[BundledFile], new: &[BundledFile]) -> Result<A
     if def.id != app.id {
         return Err("The id of an app cannot be changed, deploy a new app instead".into());
     }
-    if def.files != find_def(old)?.files {
+    if find_def(old).is_ok_and(|old| old.files != def.files) {
         return Err("To change which files an app has, deploy it from its folder".into());
     }
     Ok(def.apply(app))
@@ -745,6 +745,9 @@ mod tests {
         assert_eq!(changed.node_id, "node");
         let changed = change("cpu_cores = 1.0", "cpu_cores = 2.5").unwrap();
         assert_eq!(changed.cpu_cores, 2.5);
+        // Deployed by a version that did not check it
+        let broken = [file(APP_FILE, &format!("{}[old]\n", text))];
+        assert!(apply_changes(app.clone(), &broken, &old).is_ok());
         for (from, to, error) in [
             (r#""x""#, r#""y""#, "id of an app"),
             (r#""ab""#, r#""new""#, "from its folder"),

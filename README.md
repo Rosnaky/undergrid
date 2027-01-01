@@ -138,7 +138,7 @@ undergrid --node http://<NODE_IP>:7070 app status
 undergrid --node http://<NODE_IP>:7070 app logs <app> [service]
 ```
 
-Deploy again to update an app. This also pulls new images. `app stop` and `app start` keep everything in place. An app also stays on its node when that node goes offline, until you [recover it](#copies-of-apps) or [Undergrid does](#recovering-automatically).
+Deploy again to update an app. This also pulls new images. If you raise its limits above what is free on its node, it moves to another node with its data. If no node has enough room, the deploy is refused and the app keeps running as before. `app stop` and `app start` keep everything in place. An app also stays on its node when that node goes offline, until you [recover it](#copies-of-apps) or [Undergrid does](#recovering-automatically).
 
 A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
 

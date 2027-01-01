@@ -694,7 +694,7 @@ fn apps_stay_on_their_node() {
     let mut o = Orchestrator::new(DrfScheduler);
     o.deploy_app(app("web", false)).unwrap();
     assert!(o.place_apps(&[app_node("A", 0)]));
-    assert_eq!(o.reserved_resources()["A"], (1.0, 1000, 1000));
+    assert_eq!(o.reserved_resources(None)["A"], (1.0, 1000, 1000));
 
     // The data is still on A
     o.requeue_lost_tasks(|_| false);

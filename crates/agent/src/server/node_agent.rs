@@ -123,6 +123,11 @@ impl NodeAgentService {
                 let recovery = if app.running && app.node_id == s.raft.node_id && s.is_cut_off(app)
                 {
                     "stopped until this node reaches the others, or it could run twice".to_string()
+                } else if app.needs_move && s.moving_apps.contains(&app.id) {
+                    "moving to a node with enough room".to_string()
+                } else if app.needs_move {
+                    "its node does not have enough room, moves once another one can take it"
+                        .to_string()
                 } else {
                     s.recoveries.get(&app.id).cloned().unwrap_or_default()
                 };
@@ -885,7 +890,7 @@ impl NodeAgent for NodeAgentService {
         if let Some(mut leader) = self.leader().await? {
             return leader.deploy_app(req).await;
         }
-        let app = req
+        let mut app = req
             .app
             .ok_or_else(|| Status::invalid_argument("Missing app"))?;
         let dir = self.state.read().await.apps_dir();
@@ -904,6 +909,21 @@ impl NodeAgent for NodeAgentService {
                 error: error.to_string(),
             }));
         }
+        let needs_move = {
+            let mut s = self.state.write().await;
+            // The new settings may work there
+            s.refused_moves.retain(|(id, _), _| *id != app.id);
+            s.needs_move(&app)
+        };
+        app.needs_move = match needs_move {
+            Ok(needs_move) => needs_move,
+            Err(error) => {
+                return Ok(Response::new(ChangeAppResponse {
+                    accepted: false,
+                    error,
+                }));
+            }
+        };
         self.change_apps(|o| match req.replaces.as_str() {
             "" => o.deploy_app(app),
             replaces => o.replace_app(app, replaces),
