@@ -3139,6 +3139,13 @@ async fn apps_move_if_new_limits_do_not_fit() {
         s.orchestrator.apps.insert(id.to_string(), waiting);
     }
     s.orchestrator.apps.get_mut("neighbour").unwrap().cpu_cores = 0.1;
+    // An app that is on its way only needs room once
+    s.moving_apps.insert("x".to_string(), "B".to_string());
+    let x = s.orchestrator.apps["x"].clone();
+    assert!(s.has_room("B", &x));
+    assert_eq!(s.other_node(&x).as_deref(), Some("B"));
+    assert!(!s.has_room("B", &s.orchestrator.apps["y"]));
+    s.moving_apps.clear();
     s.raft.role = raft::Role::Leader;
     drop(s);
     let pool = ClientPool::new(test_token());
@@ -3413,7 +3420,7 @@ volumes: {data: {}}
         snapshot.unwrap().cpu.cpu_cores = 1;
     }
     let mut error = String::new();
-    for cpu_cores in [5.0, 2.0] {
+    for cpu_cores in [5.0, 3.0] {
         for _ in 0..10 {
             let request = DeployAppRequest {
                 app: Some(App {

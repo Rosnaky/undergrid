@@ -484,7 +484,8 @@ impl NodeState {
     }
 
     pub fn has_room(&self, node_id: &str, app: &App) -> bool {
-        let nodes = self.free_resources();
+        // It may be on its way there already
+        let nodes = self.free_resources_without(Some(app));
         nodes.iter().any(|n| n.node_id == node_id && fits(n, app))
     }
 
@@ -502,7 +503,7 @@ impl NodeState {
 
     /// Another node that can take an app with its data
     pub fn other_node(&self, app: &App) -> Option<String> {
-        let mut nodes = self.free_resources();
+        let mut nodes = self.free_resources_without(Some(app));
         nodes.retain(|n| {
             let key = (app.id.clone(), n.node_id.clone());
             // A node that is back may still have the volumes from before the copy was used

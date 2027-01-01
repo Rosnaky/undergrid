@@ -197,6 +197,12 @@ impl NodeAgentService {
             return Ok(());
         }
         if let Some(path) = data.unnamed_volume().await.map_err(failed)? {
+            if !is_failing && !data.is_deployed(&app) {
+                // The new version could have a name for it
+                return Err(Status::aborted(
+                    "The app is still starting, try again later",
+                ));
+            }
             return Err(failed(format!(
                 "The data in {} would be lost, add a named volume for it in docker-compose.yml",
                 path

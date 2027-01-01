@@ -275,10 +275,10 @@ fn reschedule_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, pool: &Cli
             let mut s = state.write().await;
             s.moving_apps.remove(&app.id);
             if let Err(e) = result {
-                tracing::warn!(app = %app.id, "Could not move app: {}", e);
                 let current = s.orchestrator.apps.get(&app.id).map(deployment);
                 // It was busy or changed, which is no reason to wait for long
                 if e.code() != Code::Aborted && current == Some(deployment(&app)) {
+                    tracing::warn!(app = %app.id, "Could not move app: {}", e);
                     let reason = (Instant::now(), e.message().to_string());
                     s.refused_moves.insert((app.id, target), reason);
                 }

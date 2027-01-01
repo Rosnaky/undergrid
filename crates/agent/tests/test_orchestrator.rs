@@ -793,7 +793,17 @@ fn failing_app_does_not_return_to_a_node_it_failed_on() {
         deployment: agent::apps::deployment(&o.apps["a"]),
         restore: None,
     };
+    // A move that is taken back is still needed
+    o.apps.get_mut("a").unwrap().needs_move = true;
+    let back = mesh::undergrid::AssignAppRequest {
+        from_node_id: "B".to_string(),
+        to_node_id: "A".to_string(),
+        ..request.clone()
+    };
+    o.assign_app(&back).unwrap();
+    assert!(o.apps["a"].needs_move);
     o.assign_app(&request).unwrap();
+    assert!(!o.apps["a"].needs_move);
     o.mark_failed("a", "A");
     assert_eq!(o.find_other_node(&o.apps["a"], &nodes), None);
 

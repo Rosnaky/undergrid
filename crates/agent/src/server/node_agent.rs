@@ -123,7 +123,7 @@ impl NodeAgentService {
                 let recovery = if app.running && app.node_id == s.raft.node_id && s.is_cut_off(app)
                 {
                     "stopped until this node reaches the others, or it could run twice".to_string()
-                } else if app.needs_move {
+                } else if app.needs_move && app.running && hostname.is_some() {
                     s.describe_move(app)
                 } else {
                     s.recoveries.get(&app.id).cloned().unwrap_or_default()

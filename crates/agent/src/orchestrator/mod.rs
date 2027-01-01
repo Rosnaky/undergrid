@@ -312,10 +312,10 @@ impl Orchestrator {
             ));
         };
         app.failed_nodes.remove(&req.to_node_id);
+        app.needs_move &= app.node_id == req.to_node_id;
         app.node_id = req.to_node_id.clone();
         app.restore = req.restore;
         app.empty = false;
-        app.needs_move = false;
         Ok(())
     }
 
