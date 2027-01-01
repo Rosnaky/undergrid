@@ -29,6 +29,9 @@ use crate::{
 /// Longer than QUORUM_TIMEOUT_MS and than handling the messages from before a sleep
 const WAKE_DELAY: Duration = Duration::from_secs(4);
 
+/// A node that slept for longer does not take over the apps of the other one
+const MAX_SLEEP: Duration = Duration::from_secs(5 * 60);
+
 fn today() -> u64 {
     now_ms() / (24 * 60 * 60 * 1000)
 }
@@ -228,14 +231,19 @@ impl NodeState {
         self.last_synced = Some((SystemTime::now(), Instant::now()));
     }
 
+    /// Whether there are at most two nodes. A third one can be asleep and come back.
+    /// shortcut: it only counts for a day, save which nodes are gone if they sleep for longer
+    pub fn is_small(&self) -> bool {
+        self.raft.peers.len() < 2 && self.raft.last_day_of_three + 1 < today()
+    }
+
     /// Whether the other nodes may soon start this app, since they do not reach this one
     pub fn is_cut_off(&self, app: &App) -> bool {
         let Some(minutes) = app.auto_recover_minutes else {
             return false;
         };
-        // Two nodes cannot tell which of them is cut off. A third one can be asleep and come back.
-        // shortcut: it only counts for a day, save which nodes are gone if they sleep for longer
-        if self.raft.peers.len() < 2 && self.raft.last_day_of_three + 1 < today() {
+        // Two nodes cannot tell which of them is cut off
+        if self.is_small() {
             return false;
         }
         // One minute to stop the app
@@ -250,6 +258,15 @@ impl NodeState {
         // The clock can be set back, but only it notices when a virtual machine like WSL slept
         let (time, instant) = self.last_synced?;
         Some(instant.elapsed().max(time.elapsed().unwrap_or_default()))
+    }
+
+    /// Whether this node was running since its last contact. Otherwise it may have missed
+    /// newer apps
+    pub fn was_awake(&self) -> bool {
+        self.last_synced.is_some_and(|(time, instant)| {
+            let slept = time.elapsed().unwrap_or_default();
+            slept.saturating_sub(instant.elapsed()) < MAX_SLEEP
+        })
     }
 
     /// Whether a message of the leader counts as contact. After a longer time without it,
@@ -308,9 +325,18 @@ impl NodeState {
 
     /// Whether all online nodes have told this leader about their copies
     pub fn knows_all_copies(&self) -> bool {
-        self.raft.peers.iter().all(|p| {
-            self.copies.term == self.raft.term && self.copies.nodes.contains_key(&p.node_id)
-        })
+        let mut peers = self.raft.peers.iter();
+        peers.all(|p| self.knows_copies_of(&p.node_id))
+    }
+
+    pub fn knows_copies_of(&self, node_id: &str) -> bool {
+        self.copies.term == self.raft.term && self.copies.nodes.contains_key(node_id)
+    }
+
+    /// Whether a node refuses the data of an app because of old volumes
+    pub fn has_older_data(&self, node_id: &str, app_id: &str) -> bool {
+        let node = self.copies.nodes.get(node_id);
+        node.is_some_and(|n| n.older_data.iter().any(|id| id == app_id))
     }
 
     /// Nodes with jobs of another cluster must not join, one side would lose them

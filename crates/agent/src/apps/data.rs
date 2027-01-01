@@ -16,7 +16,7 @@ use tokio_stream::Stream;
 use tonic::Status;
 
 use crate::apps::{
-    compose::{Compose, START_TIMEOUT, docker, output},
+    compose::{Compose, START_TIMEOUT, docker, output, volume_projects},
     deployment, marker, restored_marker,
 };
 
@@ -197,6 +197,14 @@ impl AppData {
         if self.spare().is_some() {
             self.remove_volumes().await?;
         }
+        self.check_room().await
+    }
+
+    /// Whether `make_room` would refuse
+    pub async fn check_room(&self) -> Result<(), String> {
+        if self.spare().is_some() {
+            return Ok(());
+        }
         match self.volumes().await?.into_values().next() {
             Some(volume) => Err(older_data(&volume)),
             None => Ok(()),
@@ -229,6 +237,17 @@ pub fn older_data(volume: &str) -> String {
          If you do not need it, remove it there with: docker volume rm {}",
         volume
     )
+}
+
+/// Apps with volumes on this node for which `make_room` would refuse
+pub async fn with_older_data(root: &Path, port: u16) -> Result<Vec<String>, String> {
+    let prefix = super::compose(root, port, "");
+    let projects = volume_projects().await?;
+    let ids = projects
+        .iter()
+        .filter_map(|p| p.strip_prefix(prefix.project()))
+        .filter(|id| AppData::new(root, port, id).spare().is_none());
+    Ok(ids.map(str::to_string).collect())
 }
 
 /// Apps with a spare copy that is at least this old

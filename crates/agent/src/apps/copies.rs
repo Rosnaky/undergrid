@@ -286,6 +286,7 @@ mod tests {
                 limit_bytes: *limit_bytes,
                 errors: HashMap::new(),
                 free_bytes: 1000,
+                older_data: vec![],
             };
             (id.to_string(), node)
         });

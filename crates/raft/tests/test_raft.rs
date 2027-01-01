@@ -475,6 +475,27 @@ fn leader_steps_down_on_higher_term_append_entries() {
 }
 
 #[test]
+fn leaders_of_the_same_term_both_step_down() {
+    let leader = |id: &str, other: &str| {
+        let mut n = node(id, vec![peer(other, other, 1)]);
+        n.role = Role::Leader;
+        n.term = 5;
+        n
+    };
+    let (mut a, mut b) = (leader("A", "B"), leader("B", "A"));
+    let answer = a.handle_append_entries_request("B".to_string(), 5);
+    let RaftMessage::AppendEntriesResponse { term, success, .. } = answer else {
+        panic!("Wrong answer");
+    };
+    assert!(!success);
+    b.handle_append_entries_response("A".to_string(), term, success);
+    for n in [&a, &b] {
+        assert!(matches!(n.role, Role::Follower));
+        assert_eq!((n.term, &n.leader_id), (6, &None));
+    }
+}
+
+#[test]
 fn accept_append_entries_from_new_leader() {
     let mut n = node("C", vec![peer("A", "A", 0), peer("B", "B", 1)]);
     n.term = 1;

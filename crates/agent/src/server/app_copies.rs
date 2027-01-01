@@ -7,9 +7,10 @@ use std::{
 use mesh::{
     transfer::{next_part, send_part},
     undergrid::{
-        App, AppAction, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource, NextCopyRequest,
-        NextCopyResponse, NodeCopies, RemoveAppRequest, Restore, RestoreAppRequest, VolumeData,
-        next_copy_response::Order, node_agent_server::NodeAgent, volume_data::Part,
+        App, AppAction, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource,
+        ForgetNodeRequest, NextCopyRequest, NextCopyResponse, NodeCopies, RemoveAppRequest,
+        Restore, RestoreAppRequest, VolumeData, next_copy_response::Order,
+        node_agent_server::NodeAgent, volume_data::Part,
     },
 };
 use raft::Role;
@@ -23,7 +24,7 @@ use crate::{
         copies::{self, Key, key},
         data::AppData,
     },
-    node::state::save,
+    node::{discovery::rejoin_removed, state::save},
     orchestrator::now_ms,
     server::{
         app_data::{failed, fill_volumes, no_room, send_volumes},
@@ -299,10 +300,25 @@ impl NodeAgentService {
     }
 
     async fn own_copies(&self) -> NodeCopies {
-        let (dir, limit_bytes, errors) = {
+        let (dir, limit_bytes, errors, apps, own_id, apps_dir, port) = {
             let s = self.state.read().await;
-            (s.copies_dir(), s.copy_limit, s.copy_errors.clone())
+            let apps = s.orchestrator.apps.values();
+            let apps = apps.map(|a| (a.id.clone(), a.node_id.clone()));
+            (
+                s.copies_dir(),
+                s.copy_limit,
+                s.copy_errors.clone(),
+                apps.collect::<HashMap<_, _>>(),
+                s.raft.node_id.clone(),
+                s.apps_dir(),
+                s.port,
+            )
         };
+        let mut older_data = apps::data::with_older_data(&apps_dir, port)
+            .await
+            // It could not take any app then
+            .unwrap_or_else(|_| apps.keys().cloned().collect());
+        older_data.retain(|id| apps.get(id) != Some(&own_id));
         // It does not exist before the first copy
         let _ = fs::create_dir_all(&dir);
         NodeCopies {
@@ -310,6 +326,7 @@ impl NodeAgentService {
             limit_bytes,
             errors,
             free_bytes: copies::usable_bytes(&dir),
+            older_data,
         }
     }
 
@@ -576,18 +593,23 @@ impl NodeAgentService {
             return Err(failed(e));
         }
         self.state.write().await.app_reports.remove(&app.id);
-        if keep_volumes {
-            return Ok(());
-        }
         // Until this node knows, it would start the app again without its data
         let start = Instant::now();
         while (self.find_app(&app.id).await).is_ok_and(|a| a.created_ms == app.created_ms) {
             if start.elapsed() > REMOVE_TIMEOUT {
+                if keep_volumes {
+                    return Ok(());
+                }
                 return Err(failed(
                     "The app is removed, but its volumes are still there",
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if keep_volumes {
+            // The app should not come back here, even right after this
+            let _ = self.ask_for_order(None).await;
+            return Ok(());
         }
         // After a crash it would do the same
         save(&self.state).await.map_err(save_failed)?;
@@ -610,23 +632,31 @@ impl NodeAgentService {
     /// Start apps on another node if theirs is `gone` for too long. A new leader starts to count
     /// again, so the old node had enough time to stop them
     pub async fn recover_lost_apps(&self, gone: &mut HashMap<String, Instant>) {
-        let lost: Vec<App> = {
+        let (lost, mut pair) = {
             let s = self.state.read().await;
+            let is_leader = matches!(s.raft.role, Role::Leader);
+            // Two nodes lose their leader if one is gone, so the other has to decide alone
+            let pair = match &s.raft.peers[..] {
+                [peer] if s.raft.leader_id.is_none() && s.is_small() => Some(peer.node_id.clone()),
+                _ => None,
+            };
             let apps = s.orchestrator.apps.values();
             let lost = apps.filter(|a| {
-                matches!(s.raft.role, Role::Leader)
-                    && a.running
+                a.running
                     && a.auto_recover_minutes.is_some()
                     && !a.node_id.is_empty()
-                    && s.hostname_and_addr(&a.node_id).is_none()
+                    && match &pair {
+                        Some(peer) => a.node_id == *peer,
+                        None => is_leader && s.hostname_and_addr(&a.node_id).is_none(),
+                    }
             });
-            lost.cloned().collect()
+            (lost.cloned().collect::<Vec<App>>(), pair)
         };
         gone.retain(|id, _| lost.iter().any(|a| a.node_id == *id));
 
         let mut recoveries = HashMap::new();
         for app in lost {
-            let since = gone.entry(app.node_id).or_insert_with(Instant::now);
+            let since = gone.entry(app.node_id.clone()).or_insert_with(Instant::now);
             let minutes = u64::from(app.auto_recover_minutes.unwrap_or_default());
             let left = Duration::from_secs(60 * minutes).saturating_sub(since.elapsed());
             if !left.is_zero() {
@@ -634,22 +664,69 @@ impl NodeAgentService {
                 recoveries.insert(app.id, format!("starts on another node in {} min", minutes));
                 continue;
             }
-            let request = RestoreAppRequest {
-                app_id: app.id.clone(),
-                ..Default::default()
-            };
-            let error = match self.bring_back(request).await {
-                Ok(response) => response.into_inner().error,
-                Err(e) => message(e),
-            };
-            if error.is_empty() {
-                tracing::warn!(app = %app.id, "Node is gone, app starts on another one");
-            } else {
-                let error = format!("cannot start on another node: {}", error);
-                recoveries.insert(app.id, error);
+            match self.recover(&app, &mut pair).await {
+                Ok(()) => {
+                    tracing::warn!(app = %app.id, "Node is gone, app starts on another one");
+                }
+                Err(e) => {
+                    recoveries.insert(app.id, format!("cannot start on another node: {}", e));
+                }
             }
         }
         self.state.write().await.recoveries = recoveries;
+    }
+
+    async fn recover(&self, app: &App, pair: &mut Option<String>) -> Result<(), String> {
+        if let Some(peer) = pair {
+            self.app_data(&app.id).await.check_room().await?;
+            self.leave_pair(peer, app).await?;
+            *pair = None;
+        }
+        let request = RestoreAppRequest {
+            app_id: app.id.clone(),
+            ..Default::default()
+        };
+        let error = match self.bring_back(request).await {
+            Ok(response) => response.into_inner().error,
+            Err(e) => message(e),
+        };
+        if error.is_empty() { Ok(()) } else { Err(error) }
+    }
+
+    /// Remove the only other node and become the leader, if this one can run the app
+    async fn leave_pair(&self, peer: &str, app: &App) -> Result<(), String> {
+        if !self.state.read().await.was_awake() {
+            return Err("This node was off or asleep and may not know the newest apps".to_string());
+        }
+        if self.newest_copy(app).await.is_none() {
+            return Err("No online machine has a copy of this app".to_string());
+        }
+        let addr = {
+            let s = self.state.read().await;
+            if !s.has_room(&s.raft.node_id, app) {
+                return Err(no_room(&s.hostname));
+            }
+            s.hostname_and_addr(peer).map(|(_, addr)| addr)
+        };
+        let request = ForgetNodeRequest {
+            node: peer.to_string(),
+        };
+        let response = self.forget_node(Request::new(request)).await;
+        let response = response.map_err(message)?.into_inner();
+        if !response.success {
+            return Err(response.error);
+        }
+        if let Some(addr) = addr {
+            rejoin_removed(self.state.clone(), self.client_pool.clone(), addr);
+        }
+        let start = Instant::now();
+        while !matches!(self.state.read().await.raft.role, Role::Leader) {
+            if start.elapsed() > REMOVE_TIMEOUT {
+                return Err("This node did not become the leader".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
     }
 
     /// Start a removed app, or one whose node is gone, from its newest copy
@@ -720,8 +797,9 @@ impl NodeAgentService {
             ..settings
         };
         app.running |= old.is_none();
+        let own_room = self.app_data(&app.id).await.check_room().await;
 
-        let (nodes, holders) = {
+        let (nodes, holders, refusing) = {
             let s = self.state.read().await;
             let target = req.node.as_deref().map(|n| s.find_node(n)).transpose();
             let target = target.map_err(failed)?;
@@ -735,16 +813,44 @@ impl NodeAgentService {
                 })
             };
             let mut nodes = s.free_resources();
-            nodes.retain(|n| target.as_ref().is_none_or(|id| *id == n.node_id));
+            let mut refusing = vec![];
+            nodes.retain(|n| {
+                if let Some(id) = &target {
+                    return *id == n.node_id;
+                }
+                // It could have been removed just now
+                let Some((hostname, _)) = s.hostname_and_addr(&n.node_id) else {
+                    return false;
+                };
+                let is_own = n.node_id == s.raft.node_id;
+                let refuses = if is_own {
+                    own_room.is_err()
+                } else {
+                    s.has_older_data(&n.node_id, &app.id)
+                };
+                if refuses {
+                    refusing.push(hostname);
+                }
+                !refuses
+            });
             let holders = nodes.iter().filter(|n| holds(&n.node_id)).cloned();
             let holders: Vec<_> = holders.collect();
-            (nodes, holders)
+            (nodes, holders, refusing)
         };
         let old_node = old.map(|a| a.node_id);
         // It is from before the app was removed
         self.state.write().await.app_reports.remove(&app.id);
-        self.change_apps(move |o| o.bring_back(app, old_node, [&holders, &nodes]))
-            .await
+        let change = self.change_apps(move |o| o.bring_back(app, old_node, [&holders, &nodes]));
+        let mut response = change.await?;
+        let error = &mut response.get_mut().error;
+        if !error.is_empty() && !refusing.is_empty() {
+            let nodes = refusing.join(", ");
+            *error += &format!(
+                ". Older data of this app is still on {}, or Docker does not work there",
+                nodes
+            );
+        }
+        Ok(response)
     }
 }
 

@@ -237,7 +237,13 @@ The minimum is 3. Changes since the copy are lost, so choose more than a reboot 
 
 The setting cannot be added or lowered while the node of the app is offline.
 
-So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. A machine that wakes up from sleep can run them for a few more seconds, and one that boots without a network for about a minute. This needs at least 3 nodes, and all of them have to run a version that knows the setting. A third node that is off still counts for a day. With 5 or more nodes, apps can still run twice if several nodes were turned off one after another and then come back without reaching the rest.
+So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. A machine that wakes up from sleep can run them for a few more seconds, and one that boots without a network for about a minute. All nodes have to run a version that knows the setting.
+
+Two nodes cannot tell whether the other one is off or only the connection between them is lost, so none of them stops its apps. The one that is left removes the other from the cluster and starts its apps, which **can run twice** until the connection is back. Then one of them stops and only keeps its volumes. A third node avoids this, and does not have to run apps itself. It still counts for a day after it was last online.
+
+A node that was off or asleep since it last reached the other one does not take over, since its list of apps may be old. Nodes that still have old volumes of an app are left out. If no other node has room, the app waits for its old node.
+
+With 5 or more nodes, apps can also run twice if several nodes were turned off one after another and then come back without reaching the rest.
 
 ## Submitting a job
 A job is a TOML file listing Docker tasks and what each one needs. Tasks with `depends_on` wait for their dependencies to finish; everything else runs in parallel across the cluster.

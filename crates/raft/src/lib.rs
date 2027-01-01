@@ -309,6 +309,10 @@ impl RaftNode {
     pub fn handle_append_entries_request(&mut self, leader_id: String, term: u64) -> RaftMessage {
         self.update_last_seen(leader_id.clone());
 
+        // Two nodes that removed each other can lead the same term, a new one decides who is right
+        if term == self.term && matches!(self.role, Role::Leader) {
+            self.step_down_to_follower(term + 1);
+        }
         if term < self.term {
             return RaftMessage::AppendEntriesResponse {
                 to: leader_id.clone(),

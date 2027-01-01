@@ -542,7 +542,7 @@ impl NodeAgent for NodeAgentService {
                 let removed = peer.node_id.clone();
                 self.state.write().await.raft.remove_peer(&removed);
                 save(&self.state).await.map_err(save_failed)?;
-                tracing::info!(node_id = %removed, "Node removed by the user");
+                tracing::info!(node_id = %removed, "Node removed");
                 // The other survivors count it as well
                 for other in peers.iter().filter(|p| p.node_id != removed) {
                     if let Err(e) =

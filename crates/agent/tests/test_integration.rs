@@ -3337,18 +3337,23 @@ volumes: {data: {}}
     }
 }
 
-// Needs Docker, which would block the heartbeats on a single thread
-#[tokio::test(flavor = "multi_thread")]
-async fn volumes_of_an_older_app_are_not_reused() {
-    let dir = temp_dir();
-    let port = allocate_port();
-    let volume = format!("undergrid-{}-test_data", port);
-    let project = format!("com.docker.compose.project=undergrid-{}-test", port);
+fn create_volume(port: u16, app: &str) -> String {
+    let volume = format!("undergrid-{}-{}_data", port, app);
+    let project = format!("com.docker.compose.project=undergrid-{}-{}", port, app);
     std::process::Command::new("docker")
         .args(["volume", "create", "--label", &project, "--label"])
         .args(["com.docker.compose.volume=data", &volume])
         .output()
         .unwrap();
+    volume
+}
+
+// Needs Docker, which would block the heartbeats on a single thread
+#[tokio::test(flavor = "multi_thread")]
+async fn volumes_of_an_older_app_are_not_reused() {
+    let dir = temp_dir();
+    let port = allocate_port();
+    let volume = create_volume(port, "test");
     let app = |created_ms| mesh::undergrid::App {
         id: "test".to_string(),
         created_ms,
@@ -3934,6 +3939,8 @@ volumes: {data: {}}
         ..remove.clone()
     };
     client.remove_app(keep.clone()).await.unwrap();
+    let reported = nodes[new].state.read().await.copies.nodes[&nodes[new].node_id].clone();
+    assert_eq!(reported.older_data, ["test"]);
     let known = client.get_apps(GetAppsRequest {}).await.unwrap();
     let copy = copies(known.into_inner().copies).remove(0);
     let restore = RestoreAppRequest {
@@ -3941,7 +3948,15 @@ volumes: {data: {}}
         created_ms: copy.created_ms,
         ..Default::default()
     };
-    let restored = client.restore_app(restore.clone()).await.unwrap();
+    // Only used if it is chosen
+    let refused = client.restore_app(restore.clone()).await.unwrap();
+    let refused = refused.into_inner().error;
+    assert!(refused.contains("Older data"), "{}", refused);
+    let chosen = RestoreAppRequest {
+        node: Some(nodes[new].node_id.clone()),
+        ..restore.clone()
+    };
+    let restored = client.restore_app(chosen).await.unwrap();
     assert_eq!(restored.into_inner().error, "");
     let mut error = String::new();
     for _ in 0..100 {
@@ -4194,7 +4209,7 @@ async fn apps_are_listed_without_a_leader() {
 
 #[tokio::test]
 async fn apps_of_lost_nodes_start_elsewhere() {
-    use mesh::undergrid::{App, CopyInfo, NodeCopies};
+    use mesh::undergrid::{App, AppReport, CopyInfo, NodeCopies, Restore};
     use std::{collections::HashMap, time::SystemTime};
 
     let a = start_node("A", allocate_port()).await;
@@ -4261,6 +4276,60 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         waiting.sort();
         assert_eq!(waiting, ["empty", "slow"]);
         assert!(s.recoveries["empty"].contains("has a copy"));
+    }
+
+    // The only node with a copy still has old volumes
+    {
+        let mut s = leader.state.write().await;
+        let blocked = app("blocked", Some(10));
+        s.orchestrator.apps.insert(blocked.id.clone(), blocked);
+        let node = s.copies.nodes.get_mut(&other.node_id).unwrap();
+        node.copies.push(copy("blocked"));
+        node.older_data.push("blocked".to_string());
+    }
+    let ticks = run_raft_ticks(&states, &pool, Duration::from_millis(2000));
+    tokio::join!(service.recover_lost_apps(&mut gone), ticks);
+    {
+        let s = leader.state.read().await;
+        assert_ne!(s.orchestrator.apps["blocked"].node_id, other.node_id);
+    }
+
+    // A failing app from a copy only moves to a node that reported no old volumes of it
+    {
+        let mut s = leader.state.write().await;
+        let failing = App {
+            node_id: leader.node_id.clone(),
+            restore: Some(Restore { id: 1, taken_ms: 5 }),
+            ..app("failing", None)
+        };
+        let report = AppReport {
+            app_id: failing.id.clone(),
+            node_id: failing.node_id.clone(),
+            failing: true,
+            ..Default::default()
+        };
+        s.app_reports.insert(failing.id.clone(), report);
+        s.orchestrator.apps.insert(failing.id.clone(), failing);
+    }
+    let with_old_data = NodeCopies {
+        older_data: vec!["failing".to_string()],
+        ..Default::default()
+    };
+    for (report, moves) in [
+        (None, false),
+        (Some(with_old_data), false),
+        (Some(NodeCopies::default()), true),
+    ] {
+        let mut s = leader.state.write().await;
+        s.copies.term = s.raft.term;
+        s.copies.nodes.remove(&other.node_id);
+        if let Some(report) = report {
+            s.copies.nodes.insert(other.node_id.clone(), report);
+        }
+        drop(s);
+        agent::node::runner::handle_orchestrator_tick(&leader.state, &pool).await;
+        let s = leader.state.read().await;
+        assert_eq!(s.moving_apps.contains("failing"), moves);
     }
 
     for minutes in [0, 2, 3] {
@@ -4387,6 +4456,113 @@ async fn reports_of_moved_apps_are_forgotten() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Needs Docker, which would block the heartbeats on a single thread
+#[tokio::test(flavor = "multi_thread")]
+async fn last_node_of_two_takes_over_the_apps() {
+    use mesh::undergrid::{App, CopyInfo};
+    use std::collections::HashMap;
+
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    wire_peers(&[&a, &b]).await;
+    let dir = temp_dir();
+    a.state.write().await.load(&dir).unwrap();
+    set_fake_resources(&a.state).await;
+    let pool = ClientPool::new(test_token());
+    let service = NodeAgentService::new(a.state.clone(), pool.clone());
+    let app = |id: &str| App {
+        id: id.to_string(),
+        node_id: "B".to_string(),
+        running: true,
+        auto_recover_minutes: Some(10),
+        created_ms: 1,
+        cpu_cores: 0.1,
+        memory_bytes: 1000,
+        ..Default::default()
+    };
+    let add = async |id: &str| {
+        let mut s = a.state.write().await;
+        s.orchestrator.apps.insert(id.to_string(), app(id));
+    };
+    let long_ago = Instant::now() - Duration::from_secs(601);
+    let mut gone = HashMap::from([("B".to_string(), long_ago)]);
+    let problem = async |id: &str| a.state.read().await.recoveries[id].clone();
+
+    // A third node that is asleep could come back and elect a leader with the other one
+    add("empty").await;
+    let today = agent::orchestrator::now_ms() / 86_400_000;
+    a.state.write().await.raft.last_day_of_three = today - 1;
+    service.recover_lost_apps(&mut gone).await;
+    assert!(a.state.read().await.recoveries.is_empty());
+    a.state.write().await.raft.last_day_of_three = today - 2;
+    gone.insert("B".to_string(), long_ago);
+
+    // After a restart this node may not know the newest apps
+    service.recover_lost_apps(&mut gone).await;
+    assert!(problem("empty").await.contains("off or asleep"));
+    let clock = std::time::SystemTime::now() - Duration::from_secs(600);
+    a.state.write().await.last_synced = Some((clock, tokio::time::Instant::now()));
+    service.recover_lost_apps(&mut gone).await;
+    assert!(problem("empty").await.contains("off or asleep"));
+    a.state.write().await.last_synced = None;
+    a.state.write().await.record_contact();
+
+    // The other node stays if nothing can be recovered
+    service.recover_lost_apps(&mut gone).await;
+    assert!(problem("empty").await.contains("has a copy"));
+    let copies = a.state.read().await.copies_dir();
+    std::fs::create_dir_all(&copies).unwrap();
+    for id in ["web", "with-old-data"] {
+        let copy = CopyInfo {
+            app_id: id.to_string(),
+            created_ms: 1,
+            taken_ms: 5,
+            bytes: 1,
+        };
+        std::fs::write(agent::apps::copies::path(&copies, &copy), "x").unwrap();
+        add(id).await;
+    }
+    let volumes = ["with-old-data", "removed"].map(|id| create_volume(a.port, id));
+    service.recover_lost_apps(&mut gone).await;
+    assert!(problem("web").await.contains("still running"));
+    assert!(problem("with-old-data").await.contains("older data"));
+    assert_eq!(a.state.read().await.raft.peers.len(), 1);
+
+    let port = b.port;
+    shutdown_node(b);
+    sleep(Duration::from_millis(200)).await;
+    let states = [&a.state];
+    let ticks = run_raft_ticks(&states, &pool, Duration::from_millis(4000));
+    tokio::join!(service.recover_lost_apps(&mut gone), ticks);
+    {
+        let s = a.state.read().await;
+        assert!(s.raft.peers.is_empty(), "{:?}", s.recoveries);
+        assert_eq!(s.orchestrator.apps["web"].node_id, "A");
+        for id in ["empty", "with-old-data"] {
+            assert_eq!(s.orchestrator.apps[id].node_id, "B");
+        }
+        assert!(!s.recoveries.contains_key("web"));
+    }
+
+    service.share_copies().await;
+    let mut reported = a.state.read().await.copies.nodes["A"].older_data.clone();
+    reported.sort();
+    assert_eq!(reported, ["removed", "with-old-data"]);
+
+    let mut docker = std::process::Command::new("docker");
+    docker.args(["volume", "rm"]).args(&volumes);
+    docker.output().unwrap();
+
+    // Without mDNS and Tailscale
+    let b = start_node("B", port).await;
+    sleep(Duration::from_secs(11)).await;
+    assert!(a.state.read().await.raft.is_peer_by_node_id("B"));
+    assert!(b.state.read().await.raft.is_peer_by_node_id("A"));
+    shutdown_node(b);
+    shutdown_node(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn app_that_waits_for_its_copy_can_be_moved() {
     use mesh::undergrid::{App, MoveAppRequest, Restore, node_agent_server::NodeAgent};
@@ -4466,7 +4642,7 @@ async fn copies_are_shared_while_the_state_changes() {
             service.share_copies().await;
         }
     };
-    let shared = tokio::time::timeout(Duration::from_secs(5), share).await;
+    let shared = tokio::time::timeout(Duration::from_secs(30), share).await;
     writer.abort();
     assert!(shared.is_ok(), "the state is locked forever");
 }

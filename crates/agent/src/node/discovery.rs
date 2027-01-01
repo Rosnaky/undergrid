@@ -37,6 +37,16 @@ async fn join(client_pool: &ClientPool, addr: &str, state: &Arc<RwLock<NodeState
     }
 }
 
+/// Join a removed node once it is back. mDNS can take an hour to find it again
+pub fn rejoin_removed(state: Arc<RwLock<NodeState>>, client_pool: ClientPool, addr: String) {
+    tokio::spawn(async move {
+        while !state.read().await.raft.is_peer_by_addr(&addr) {
+            tokio::time::sleep(REJOIN_INTERVAL).await;
+            join(&client_pool, &addr, &state).await;
+        }
+    });
+}
+
 /// One at a time, so that a new node cannot enter two clusters at once
 async fn join_all(client_pool: &ClientPool, addrs: Vec<String>, state: &Arc<RwLock<NodeState>>) {
     for addr in addrs {

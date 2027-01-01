@@ -66,7 +66,9 @@ async fn files_and_settings_of_an_app_can_be_changed() {
         }
     });
     let run_apps = tokio::spawn(agent::apps::run_apps(state.clone(), token.clone()));
-    sleep(Duration::from_secs(1)).await;
+    while state.read().await.raft.leader_id.is_none() {
+        sleep(Duration::from_millis(50)).await;
+    }
 
     let toml = "[app]\nid = \"test\"\ncpu_cores = 0.1\nmemory_bytes = 1000\ndisk_bytes = 1000\n";
     std::fs::write(dir.join("app/undergrid.toml"), toml).unwrap();
