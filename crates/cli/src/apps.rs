@@ -60,6 +60,7 @@ struct AppDef {
     disk_bytes: u64,
     #[serde(default)]
     gpu: bool,
+    auto_recover_minutes: Option<u32>,
     /// Files and folders that the containers mount
     #[serde(default)]
     files: Vec<String>,
@@ -550,6 +551,7 @@ pub fn load(dir: &Path, token: &Token) -> Result<App, Error> {
         memory_bytes: def.memory_bytes,
         disk_bytes: def.disk_bytes,
         gpu: def.gpu,
+        auto_recover_minutes: def.auto_recover_minutes,
         ..Default::default()
     })
 }
@@ -588,6 +590,9 @@ pub fn describe(status: &AppStatus) -> String {
         format!("on {}, stopped", status.hostname)
     };
     let mut text = format!("{}: {}\n", app.id, place);
+    if !status.recovery.is_empty() {
+        text += &format!("  {}\n", status.recovery);
+    }
 
     let report = status.report.clone().unwrap_or_default();
     if report.services.is_empty() && report.error.is_empty() && status.online && app.running {

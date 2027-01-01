@@ -21,17 +21,16 @@ use tokio::{sync::RwLock, task::JoinSet};
 
 use crate::{
     apps::{compose::Compose, data::AppData},
+    defines::SYNC_TIMEOUT_SECS,
     node::state::NodeState,
 };
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+const FENCE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Healthy for this long means that the last restart helped
 const RECOVERED: Duration = Duration::from_secs(600);
-
-/// Time to find the cluster after a restart, since an app may have moved
-const SYNC_TIMEOUT_SECS: u64 = 60;
 
 struct Retry {
     deployment: String,
@@ -208,6 +207,36 @@ pub async fn logs(root: &Path, port: u16, id: &str, service: &str) -> Result<Str
     compose(root, port, id).logs(service).await
 }
 
+/// Stop cut off apps in time, even while they are deployed or their data is copied
+pub async fn stop_cut_off_apps(state: Arc<RwLock<NodeState>>) {
+    let mut stopped: HashSet<String> = HashSet::new();
+    loop {
+        tokio::time::sleep(FENCE_INTERVAL).await;
+        let (root, port, ids) = {
+            let s = state.read().await;
+            let apps = s.orchestrator.apps.values();
+            let apps = apps.filter(|a| a.node_id == s.raft.node_id && s.is_cut_off(a));
+            let ids: HashSet<String> = apps.map(|a| a.id.clone()).collect();
+            (s.apps_dir(), s.port, ids)
+        };
+        let mut tasks = JoinSet::new();
+        for id in &ids {
+            if !stopped.contains(id) {
+                tracing::warn!(app = %id, "Lost contact with the majority, stopping app");
+            }
+            let compose = compose(&root, port, id);
+            let id = id.clone();
+            tasks.spawn(async move {
+                if let Err(e) = compose.stop_quickly().await {
+                    tracing::warn!(app = %id, "Could not stop app: {}", e);
+                }
+            });
+        }
+        tasks.join_all().await;
+        stopped = ids;
+    }
+}
+
 /// Keep the apps of this node running
 pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
     let mut last_version = None;
@@ -281,9 +310,9 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             );
         }
 
-        let (root, port, wanted, saved) = {
+        let (root, port, wanted, saved, cut_off) = {
             let s = state.read().await;
-            let ready = s.synced
+            let ready = s.last_synced.is_some()
                 || matches!(s.raft.role, Role::Leader)
                 || s.uptime_secs() > SYNC_TIMEOUT_SECS;
             let version = Some(s.raft.data_version);
@@ -304,27 +333,46 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 .map(|app| (app.id.clone(), app.clone()))
                 .collect();
             let saved = (!is_saved).then(|| s.saved_apps.clone());
-            (s.apps_dir(), s.port, wanted, saved)
+            let cut_off = wanted.values().filter(|app| s.is_cut_off(app));
+            let cut_off: HashSet<String> = cut_off.map(|app| app.id.clone()).collect();
+            (s.apps_dir(), s.port, wanted, saved, cut_off)
         };
 
         let mut ids: HashSet<String> = local_apps(&root).into_iter().collect();
         ids.extend(wanted.keys().cloned());
+        // An app that moved before it was deployed here leaves no files
+        troubles.retain(|id, _| ids.contains(id));
+        {
+            let mut guard = state.write().await;
+            let s = &mut *guard;
+            s.app_reports
+                .retain(|id, r| r.node_id != s.raft.node_id || ids.contains(id));
+        }
         for id in ids {
-            let app = wanted.get(&id).cloned();
+            let mut app = wanted.get(&id).cloned();
             // Otherwise a crash could bring back an app whose data is already deleted
             if let Some(saved) = &saved
                 && !app.as_ref().is_some_and(|a| saved.contains(a))
             {
                 continue;
             }
-            let deployment = app.as_ref().map(deployment).unwrap_or_default();
+            let is_cut_off = cut_off.contains(&id);
+            if let Some(app) = app.as_mut().filter(|_| is_cut_off) {
+                app.running = false;
+            }
+            let mut deployment = app.as_ref().map(deployment).unwrap_or_default();
+            let is_restoring = app.as_ref().is_some_and(|a| needs_restore(&root, a));
+            if is_restoring {
+                // Problems with the copy do not count once the data is there
+                deployment.push_str(" restore");
+            }
             let waiting = retries
                 .get(&id)
                 .is_some_and(|r| r.deployment == deployment && r.at > Instant::now());
             if app.as_ref().is_none_or(|a| !a.running) {
                 troubles.remove(&id);
             }
-            if waiting || busy.contains(&id) {
+            if waiting && !is_cut_off || busy.contains(&id) {
                 continue;
             }
             // Its data is being copied
@@ -338,10 +386,14 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 .map(|((_, name), _)| name.clone())
                 .collect();
             let (root, token) = (root.clone(), token.clone());
+            let restore_failed = is_restoring && state.read().await.copy_errors.contains_key(&id);
             tasks.spawn(async move {
                 let _lock = lock;
-                let result =
+                let mut result =
                     update(&root, port, &token, &id, app.as_ref(), &restarted_lately).await;
+                if restore_failed && let Ok(update) = &mut result {
+                    update.is_broken = Some(true);
+                }
                 (id, deployment, result)
             });
         }

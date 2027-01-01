@@ -105,6 +105,7 @@ pub async fn handle_raft_tick(state: &Arc<RwLock<NodeState>>, pool: &ClientPool)
                 s.raft.step_down();
                 return;
             }
+            s.record_contact();
             s.raft.handle_offline_timeout(now, OFFLINE_TIMEOUT_MS)
         };
 

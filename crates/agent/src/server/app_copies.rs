@@ -121,10 +121,12 @@ impl NodeAgentService {
                 .iter()
                 .any(|a| (&a.id, a.created_ms) == (&k.0, k.1))
         });
-        let mut s = self.state.write().await;
+        let mut guard = self.state.write().await;
+        let s = &mut *guard;
+        let (apps, node_id) = (&s.orchestrator.apps, &s.raft.node_id);
         s.copy_errors
-            .retain(|id, _| own_apps.iter().any(|a| a.id == *id));
-        drop(s);
+            .retain(|id, _| apps.get(id).is_some_and(|a| a.node_id == *node_id));
+        drop(guard);
         for app in own_apps {
             let k = (app.id.clone(), app.created_ms);
             let is_due = match attempts.get_mut(&k) {
@@ -191,6 +193,7 @@ impl NodeAgentService {
         };
         let part = dir.join(format!("{}.own.part", app.id));
         let taken_ms = now_ms();
+        let was_running = data.is_running().await?;
 
         // Like a power cut for the copy, databases can recover from that
         let written = match data.pause().await {
@@ -215,10 +218,13 @@ impl NodeAgentService {
             }
             Err(e) => Err(e),
         };
+        // A node that is cut off stops its apps, which changes files during the copy
+        let stopped = data.is_running().await.map(|r| was_running && !r);
         let resumed = data.unpause().await;
 
-        let result = match (written, resumed) {
-            (Ok(bytes), Ok(())) => {
+        let result = match (written, resumed, stopped) {
+            (Ok(_), Ok(()), Ok(true)) => Err("The app was stopped during the copy".to_string()),
+            (Ok(bytes), Ok(()), Ok(false)) => {
                 let copy = CopyInfo {
                     app_id: app.id.clone(),
                     created_ms: app.created_ms,
@@ -227,7 +233,7 @@ impl NodeAgentService {
                 };
                 self.keep_copy(&part, copy).await
             }
-            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => Err(e),
         };
         let _ = fs::remove_file(part);
         result
@@ -591,6 +597,59 @@ impl NodeAgentService {
                 e
             ))
         })
+    }
+
+    pub async fn run_recoveries(self) {
+        let mut gone = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            self.recover_lost_apps(&mut gone).await;
+        }
+    }
+
+    /// Start apps on another node if theirs is `gone` for too long. A new leader starts to count
+    /// again, so the old node had enough time to stop them
+    pub async fn recover_lost_apps(&self, gone: &mut HashMap<String, Instant>) {
+        let lost: Vec<App> = {
+            let s = self.state.read().await;
+            let apps = s.orchestrator.apps.values();
+            let lost = apps.filter(|a| {
+                matches!(s.raft.role, Role::Leader)
+                    && a.running
+                    && a.auto_recover_minutes.is_some()
+                    && !a.node_id.is_empty()
+                    && s.hostname_and_addr(&a.node_id).is_none()
+            });
+            lost.cloned().collect()
+        };
+        gone.retain(|id, _| lost.iter().any(|a| a.node_id == *id));
+
+        let mut recoveries = HashMap::new();
+        for app in lost {
+            let since = gone.entry(app.node_id).or_insert_with(Instant::now);
+            let minutes = u64::from(app.auto_recover_minutes.unwrap_or_default());
+            let left = Duration::from_secs(60 * minutes).saturating_sub(since.elapsed());
+            if !left.is_zero() {
+                let minutes = left.as_secs().div_ceil(60);
+                recoveries.insert(app.id, format!("starts on another node in {} min", minutes));
+                continue;
+            }
+            let request = RestoreAppRequest {
+                app_id: app.id.clone(),
+                ..Default::default()
+            };
+            let error = match self.bring_back(request).await {
+                Ok(response) => response.into_inner().error,
+                Err(e) => message(e),
+            };
+            if error.is_empty() {
+                tracing::warn!(app = %app.id, "Node is gone, app starts on another one");
+            } else {
+                let error = format!("cannot start on another node: {}", error);
+                recoveries.insert(app.id, error);
+            }
+        }
+        self.state.write().await.recoveries = recoveries;
     }
 
     /// Start a removed app, or one whose node is gone, from its newest copy

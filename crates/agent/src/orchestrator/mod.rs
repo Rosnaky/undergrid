@@ -73,6 +73,21 @@ pub struct Orchestrator {
     scheduler: Box<dyn Scheduler + Send + Sync>,
 }
 
+fn check_app(app: &App) -> Result<(), OrchestratorError> {
+    let error = if !is_valid_app_id(&app.id) {
+        "The app ID can only have lowercase letters, digits and dashes"
+    } else if app.cpu_cores.is_nan() || app.cpu_cores <= 0.0 || app.memory_bytes == 0 {
+        "cpu_cores and memory_bytes must be above 0"
+    } else if app.auto_recover_minutes.is_some_and(|m| m < 3) {
+        "auto_recover_minutes must be at least 3"
+    } else if app.bundle.len() > MAX_BUNDLE_BYTES {
+        "The files of an app must be smaller than 1 MiB"
+    } else {
+        return Ok(());
+    };
+    Err(OrchestratorError::ValidationError(error.to_string()))
+}
+
 impl Orchestrator {
     pub fn new<S: Scheduler + Send + Sync + 'static>(scheduler: S) -> Self {
         Self {
@@ -248,31 +263,23 @@ impl Orchestrator {
 
     /// Add an app, or update it on the node it already runs on
     pub fn deploy_app(&mut self, app: App) -> Result<(), OrchestratorError> {
-        let error = if !is_valid_app_id(&app.id) {
-            "The app ID can only have lowercase letters, digits and dashes"
-        } else if app.cpu_cores.is_nan() || app.cpu_cores <= 0.0 || app.memory_bytes == 0 {
-            "cpu_cores and memory_bytes must be above 0"
-        } else if app.bundle.len() > MAX_BUNDLE_BYTES {
-            "The files of an app must be smaller than 1 MiB"
-        } else {
-            let (node_id, created_ms, restore, empty) = match self.apps.get(&app.id) {
-                Some(old) => (old.node_id.clone(), old.created_ms, old.restore, old.empty),
-                None => (String::new(), now_ms(), None, app.empty),
-            };
-            self.apps.insert(
-                app.id.clone(),
-                App {
-                    node_id,
-                    created_ms,
-                    restore,
-                    empty,
-                    running: true,
-                    ..app
-                },
-            );
-            return Ok(());
+        check_app(&app)?;
+        let (node_id, created_ms, restore, empty) = match self.apps.get(&app.id) {
+            Some(old) => (old.node_id.clone(), old.created_ms, old.restore, old.empty),
+            None => (String::new(), now_ms(), None, app.empty),
         };
-        Err(OrchestratorError::ValidationError(error.to_string()))
+        self.apps.insert(
+            app.id.clone(),
+            App {
+                node_id,
+                created_ms,
+                restore,
+                empty,
+                running: true,
+                ..app
+            },
+        );
+        Ok(())
     }
 
     pub fn change_app(&mut self, id: &str, action: AppAction) -> Result<(), OrchestratorError> {
@@ -319,6 +326,7 @@ impl Orchestrator {
         old_node: Option<String>,
         choices: [&[NodeResources]; 2],
     ) -> Result<(), OrchestratorError> {
+        check_app(&app)?;
         let current = self.apps.get(&app.id).map(|a| a.node_id.clone());
         if current != old_node {
             return Err(OrchestratorError::ValidationError(

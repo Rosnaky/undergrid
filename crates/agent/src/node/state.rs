@@ -3,6 +3,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use mesh::undergrid::{
@@ -18,9 +19,19 @@ use tokio::{
 };
 
 use crate::{
-    config::DEFAULT_COPY_SPACE_GB, defines::DISK_TIMEOUT, node::storage::Storage,
-    orchestrator::Orchestrator, system::SystemSnapshot,
+    config::DEFAULT_COPY_SPACE_GB,
+    defines::{DISK_TIMEOUT, QUORUM_TIMEOUT_MS, SYNC_TIMEOUT_SECS},
+    node::storage::Storage,
+    orchestrator::{Orchestrator, now_ms},
+    system::SystemSnapshot,
 };
+
+/// Longer than QUORUM_TIMEOUT_MS and than handling the messages from before a sleep
+const WAKE_DELAY: Duration = Duration::from_secs(4);
+
+fn today() -> u64 {
+    now_ms() / (24 * 60 * 60 * 1000)
+}
 
 /// Copies of apps on each node, only up to date on the leader
 #[derive(Default)]
@@ -45,9 +56,12 @@ pub struct NodeState {
     pub changed_apps: HashSet<String>, // got new files, maybe while they were stopped
     pub moving_apps: HashSet<String>,  // being moved away from a node they fail on
     pub refused_moves: HashMap<(String, String), std::time::Instant>, // app_id and node_id
-    pub synced: bool,                  // has the leader's jobs and apps
+    /// Last contact with a majority that has the same jobs and apps
+    pub last_synced: Option<(SystemTime, Instant)>,
+    woke_at: Option<Instant>,
+    pub recoveries: HashMap<String, String>, // app_id -> when it starts on another node
     pub replicated: HashMap<String, DataVersion>, // node_id -> version of its jobs
-    pub replicating: HashSet<String>,  // node_ids being updated
+    pub replicating: HashSet<String>,        // node_ids being updated
     cluster_id: Option<String>,
     pub raft: RaftNode,
     pub orchestrator: Orchestrator,
@@ -117,7 +131,9 @@ impl NodeState {
             changed_apps: HashSet::new(),
             moving_apps: HashSet::new(),
             refused_moves: HashMap::new(),
-            synced: false,
+            last_synced: None,
+            woke_at: None,
+            recoveries: HashMap::new(),
             replicated: HashMap::new(),
             replicating: HashSet::new(),
             cluster_id: None,
@@ -191,6 +207,72 @@ impl NodeState {
         }
         let peer = self.raft.peers.iter().find(|p| p.node_id == node_id)?;
         Some((peer.hostname.clone(), peer.addr()))
+    }
+
+    /// Call after contact with a majority that has the same jobs and apps
+    pub fn record_contact(&mut self) {
+        if self.raft.peers.len() > 1 {
+            self.raft.last_day_of_three = today();
+        }
+        if let Some((time, instant)) = self.last_synced {
+            // Instant stops during sleep. The first messages after it can be from before
+            let slept = time.elapsed().unwrap_or_default();
+            if slept.saturating_sub(instant.elapsed()) > Duration::from_secs(5) {
+                let woke_at = *self.woke_at.get_or_insert_with(Instant::now);
+                if woke_at.elapsed() < WAKE_DELAY {
+                    return;
+                }
+            }
+        }
+        self.woke_at = None;
+        self.last_synced = Some((SystemTime::now(), Instant::now()));
+    }
+
+    /// Whether the other nodes may soon start this app, since they do not reach this one
+    pub fn is_cut_off(&self, app: &App) -> bool {
+        let Some(minutes) = app.auto_recover_minutes else {
+            return false;
+        };
+        // Two nodes cannot tell which of them is cut off. A third one can be asleep and come back.
+        // shortcut: it only counts for a day, save which nodes are gone if they sleep for longer
+        if self.raft.peers.len() < 2 && self.raft.last_day_of_three + 1 < today() {
+            return false;
+        }
+        // One minute to stop the app
+        let limit = Duration::from_secs(60 * u64::from(minutes.saturating_sub(1)));
+        match self.since_contact() {
+            Some(time) => time >= limit,
+            None => self.uptime_secs() > SYNC_TIMEOUT_SECS,
+        }
+    }
+
+    fn since_contact(&self) -> Option<Duration> {
+        // The clock can be set back, but only it notices when a virtual machine like WSL slept
+        let (time, instant) = self.last_synced?;
+        Some(instant.elapsed().max(time.elapsed().unwrap_or_default()))
+    }
+
+    /// Whether a message of the leader counts as contact. After a longer time without it,
+    /// this node needs the newest apps first, since they may have started elsewhere
+    pub fn is_up_to_date(&self, version: DataVersion) -> bool {
+        self.raft.data_version >= version
+            || (self.since_contact()).is_some_and(|t| t.as_secs() < SYNC_TIMEOUT_SECS)
+    }
+
+    /// Whether the node of an app can still hear that it has to stop the app earlier
+    pub fn can_set_recovery(&self, app: &App) -> bool {
+        let Some(old) = self.orchestrator.apps.get(&app.id) else {
+            return true;
+        };
+        let is_earlier = app
+            .auto_recover_minutes
+            .is_some_and(|new| old.auto_recover_minutes.is_none_or(|old| new < old));
+        let timeout = Duration::from_millis(QUORUM_TIMEOUT_MS);
+        let mut peers = self.raft.peers.iter();
+        !is_earlier
+            || old.node_id.is_empty()
+            || old.node_id == self.raft.node_id
+            || peers.any(|p| p.node_id == old.node_id && p.last_seen.elapsed() < timeout)
     }
 
     /// ID of the node with this hostname or ID

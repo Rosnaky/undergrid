@@ -48,6 +48,8 @@ pub struct RaftNode {
     // Persists
     pub term: u64,
     pub voted_for: Option<String>,
+    /// Last day since 1970 with at least 3 nodes, 0 if never
+    pub last_day_of_three: u64,
 
     // Volatile
     pub role: Role,
@@ -106,6 +108,7 @@ impl RaftNode {
         Self {
             term: 0,
             voted_for: None,
+            last_day_of_three: 0,
             role: Role::Follower,
             node_id,
             peers,

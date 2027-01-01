@@ -301,6 +301,8 @@ message App {
     bool empty = 12;
     // Of its node, which could be gone
     string hostname = 13;
+    // Starts on another node once its node is gone for this long, never if not set
+    optional uint32 auto_recover_minutes = 14;
 }
 
 message Restore {
@@ -358,6 +360,8 @@ message AppStatus {
     bool online = 3;
     AppReport report = 4;
     string address = 5;
+    // When it starts on another node, or why it does not run
+    string recovery = 6;
 }
 
 message GetAppsResponse {

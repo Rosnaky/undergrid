@@ -89,8 +89,12 @@ impl NodeAgentService {
 
     /// Start an app again after its data was copied
     pub(super) async fn resume(&self, app: &App, data: &AppData) -> Result<(), String> {
-        let running = self.find_app(&app.id).await.is_ok_and(|a| a.running);
-        if running { data.start().await } else { Ok(()) }
+        // It may run elsewhere by now
+        let current = self.app_here(&app.id).await;
+        let s = self.state.read().await;
+        let may_run = current.is_ok_and(|(a, _)| a.running && !s.is_cut_off(&a));
+        drop(s);
+        if may_run { data.start().await } else { Ok(()) }
     }
 
     pub(super) async fn push(&self, mut stream: Streaming<VolumeData>) -> Result<(), Status> {
