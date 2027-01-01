@@ -139,11 +139,13 @@ impl NodeAgentService {
                 }
             })
             .collect();
-        let errors = s.copies.nodes.values().flat_map(|n| n.errors.clone());
+        let is_current = s.copies.term == s.raft.term;
+        let nodes = s.copies.nodes.values().filter(|_| is_current);
+        let errors = nodes.flat_map(|n| n.errors.clone());
         GetAppsResponse {
             apps,
             copies: s.copy_sources(own_copies),
-            copy_errors: errors.collect(),
+            copy_errors: errors.chain(s.copy_errors.clone()).collect(),
         }
     }
 

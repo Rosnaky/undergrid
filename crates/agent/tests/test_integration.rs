@@ -4134,6 +4134,9 @@ async fn apps_are_listed_without_a_leader() {
     sleep(Duration::from_millis(200)).await;
     assert_eq!(online().await, ["a"]);
 
+    let known = service.get_apps(Request::new(GetAppsRequest {})).await;
+    assert_eq!(known.unwrap().into_inner().copy_errors["other"], "error");
+
     // Copies need the leader
     let mut attempts = Default::default();
     service.copy_own_apps(&mut attempts, Duration::ZERO).await;
