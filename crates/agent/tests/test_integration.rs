@@ -4302,7 +4302,10 @@ async fn apps_of_lost_nodes_start_elsewhere() {
     assert!(s.is_cut_off(&auto));
     drop(s);
 
-    // Contact with less than the majority does not count
+    // Only contact with the majority counts
+    leader.state.write().await.last_synced = None;
+    agent::node::runner::handle_raft_tick(&leader.state, &pool).await;
+    assert!(leader.state.read().await.last_synced.is_some());
     {
         let mut s = leader.state.write().await;
         s.raft.add_peer(make_peer("C", 1));
