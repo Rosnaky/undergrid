@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod net;
 mod pages;
+mod remote;
 mod state;
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
 
 use eframe::egui;
 

@@ -1,14 +1,16 @@
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use cli::{Error, apps, message};
 use eframe::egui;
-use mesh::undergrid::{GetAppLogsRequest, GetAppVolumesRequest};
+use mesh::undergrid::{AppReport, GetAppLogsRequest, GetAppVolumesRequest};
 
 use crate::{
-    pages::{path_input, pick_folder},
+    pages::{
+        commands::{self, CommandsTab},
+        files::{self, FilesTab},
+        new_number,
+        settings::{self, SettingsTab},
+    },
     state::{BAD, State},
 };
 
@@ -17,31 +19,36 @@ const LOG_INTERVAL: Duration = Duration::from_secs(3);
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Logs,
-    Data,
+    Settings,
+    Files,
+    Commands,
 }
 
 /// One app with its tabs
 pub struct AppPage {
-    id: String,
+    pub id: String,
+    /// Tells this page from an earlier one of the same app
+    number: u64,
     tab: Tab,
-    error: Option<String>,
-    is_loading: bool,
+    pub error: Option<String>,
+    pub is_loading: bool,
 
     /// All services if empty
     service: String,
     logs: String,
     logs_at: Option<Instant>,
 
-    volumes: Option<Vec<String>>,
-    volume: String,
-    path: String,
-    replace: bool,
+    pub volumes: Option<Vec<String>>,
+    pub settings: SettingsTab,
+    pub files: FilesTab,
+    pub commands: CommandsTab,
 }
 
 impl AppPage {
     pub fn new(id: String) -> Self {
         Self {
             id,
+            number: new_number(),
             tab: Tab::Logs,
             error: None,
             is_loading: false,
@@ -49,10 +56,21 @@ impl AppPage {
             logs: String::new(),
             logs_at: None,
             volumes: None,
-            volume: String::new(),
-            path: String::new(),
-            replace: false,
+            settings: SettingsTab::default(),
+            files: FilesTab::default(),
+            commands: CommandsTab::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn open_env(&mut self, text: &str) {
+        self.tab = Tab::Settings;
+        self.settings = SettingsTab::with_env(text);
+    }
+
+    /// Something was edited but not saved
+    pub fn is_changed(&self) -> bool {
+        self.settings.is_changed() || self.files.is_changed()
     }
 }
 
@@ -64,28 +82,88 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) {
     ui.horizontal(|ui| {
         is_closed = ui.button("Back").clicked();
         ui.heading(&page.id);
-        for (tab, name) in [(Tab::Logs, "Logs"), (Tab::Data, "Data")] {
+        for (tab, name) in [
+            (Tab::Logs, "Logs"),
+            (Tab::Settings, "Settings"),
+            (Tab::Files, "Files"),
+            (Tab::Commands, "Commands"),
+        ] {
             if ui.selectable_label(page.tab == tab, name).clicked() {
                 page.tab = tab;
                 page.error = None;
             }
+        }
+        if page.is_loading && page.tab != Tab::Logs {
+            ui.spinner();
         }
     });
     if let Some(e) = &page.error {
         ui.colored_label(BAD, e);
     }
     ui.separator();
-    match page.tab {
+    let tab = page.tab;
+    ui.push_id(page.number, |ui| match tab {
         Tab::Logs => show_logs(ui, state),
-        Tab::Data => show_data(ui, state),
-    }
+        Tab::Settings => settings::show(ui, state),
+        Tab::Files => files::show(ui, state),
+        Tab::Commands => commands::show(ui, state),
+    });
     if is_closed {
-        state.app = None;
+        state.leave_app(Box::new(|_| {}));
     }
 }
 
-/// Ask the machine of the app, and forget the answer if another app was opened meanwhile
-fn load<T: Send + 'static, F>(
+/// What the machine of the app last said about it
+pub fn report(state: &State) -> AppReport {
+    let (Some(page), Some(snapshot)) = (&state.app, &state.snapshot) else {
+        return AppReport::default();
+    };
+    let status = apps::live(&snapshot.apps, &page.id);
+    status.and_then(|s| s.report.clone()).unwrap_or_default()
+}
+
+pub fn running_services(state: &State) -> Vec<String> {
+    let services = report(state).services.into_iter();
+    let running = services.filter(|s| s.state == "running");
+    running.map(|s| s.name).collect()
+}
+
+/// None until they are loaded
+pub fn volumes(ui: &mut egui::Ui, state: &mut State) -> Option<Vec<String>> {
+    let page = state.app.as_ref()?;
+    if page.volumes.is_some() {
+        return page.volumes.clone();
+    }
+    if !page.is_loading && page.error.is_none() {
+        load(
+            state,
+            |mut client, app_id| async move {
+                let request = GetAppVolumesRequest { app_id };
+                let response = client.get_app_volumes(request).await.map_err(message)?;
+                Ok(response.into_inner().volumes)
+            },
+            |page, volumes| page.volumes = Some(volumes),
+        );
+    }
+    if page_failed(state) && ui.button("Try again").clicked() {
+        retry(state);
+    }
+    None
+}
+
+fn page_failed(state: &State) -> bool {
+    state.app.as_ref().is_some_and(|p| p.error.is_some())
+}
+
+/// Something that loads by itself waits for this after an error
+pub fn retry(state: &mut State) {
+    if let Some(page) = &mut state.app {
+        page.error = None;
+    }
+}
+
+/// Ask the machine of the app, and forget the answer if the page was closed meanwhile
+pub fn load<T: Send + 'static, F>(
     state: &mut State,
     work: impl FnOnce(cli::Client, String) -> F + Send + 'static,
     done: impl FnOnce(&mut AppPage, T) + Send + 'static,
@@ -96,14 +174,15 @@ fn load<T: Send + 'static, F>(
         return;
     };
     page.is_loading = true;
-    let id = page.id.clone();
+    page.error = None;
+    let (id, number) = (page.id.clone(), page.number);
     state.net.spawn(async move {
         let result = match target.connect().await {
-            Ok(client) => work(client, id.clone()).await,
+            Ok(client) => work(client, id).await,
             Err(e) => Err(e),
         };
         move |state: &mut State| {
-            let Some(page) = state.app.as_mut().filter(|p| p.id == id) else {
+            let Some(page) = state.app.as_mut().filter(|p| p.number == number) else {
                 return;
             };
             page.is_loading = false;
@@ -119,12 +198,10 @@ fn load<T: Send + 'static, F>(
 }
 
 fn show_logs(ui: &mut egui::Ui, state: &mut State) {
+    let report = report(state);
     let Some(page) = &mut state.app else {
         return;
     };
-    let status = state.snapshot.as_ref();
-    let status = status.and_then(|s| apps::live(&s.apps, &page.id));
-    let report = status.and_then(|s| s.report.clone()).unwrap_or_default();
     ui.horizontal(|ui| {
         let mut choices = vec![(String::new(), "All services".to_string())];
         choices.extend(
@@ -175,106 +252,4 @@ fn show_logs(ui: &mut egui::Ui, state: &mut State) {
             },
         );
     }
-}
-
-fn show_data(ui: &mut egui::Ui, state: &mut State) {
-    let Some(page) = &mut state.app else {
-        return;
-    };
-    let Some(volumes) = page.volumes.clone() else {
-        if page.error.is_some() {
-            if ui.button("Try again").clicked() {
-                page.error = None;
-            }
-            return;
-        }
-        if !page.is_loading {
-            load(
-                state,
-                |mut client, app_id| async move {
-                    let request = GetAppVolumesRequest { app_id };
-                    let response = client.get_app_volumes(request).await.map_err(message)?;
-                    Ok(response.into_inner().volumes)
-                },
-                |page, volumes| {
-                    page.volume = volumes.first().cloned().unwrap_or_default();
-                    page.volumes = Some(volumes);
-                },
-            );
-        }
-        ui.weak("Loading...");
-        return;
-    };
-    if volumes.is_empty() {
-        ui.weak("This app has no volumes");
-        return;
-    }
-
-    ui.label("Copy a whole volume between this PC and the app. The app stops for a moment.");
-    ui.horizontal(|ui| {
-        ui.label("Volume");
-        for volume in volumes {
-            ui.selectable_value(&mut page.volume, volume.clone(), volume);
-        }
-    });
-    ui.horizontal(|ui| {
-        path_input(
-            ui,
-            state,
-            "Folder or .tar file on this PC",
-            |s| s.app.as_mut().map(|a| &mut a.path),
-            pick_folder,
-        );
-    });
-    let Some(page) = &mut state.app else {
-        return;
-    };
-    let (app, volume) = (page.id.clone(), page.volume.clone());
-    let path = page.path.trim().to_string();
-    ui.checkbox(
-        &mut page.replace,
-        "Delete the files that are in the volume now",
-    );
-    let replace = page.replace;
-    ui.add_enabled_ui(!path.is_empty(), |ui| {
-        ui.horizontal(|ui| {
-            if ui
-                .button("Save volume to this path")
-                .on_hover_text("Makes a new folder inside if this folder exists")
-                .clicked()
-            {
-                let title = format!("Save {} of {}", volume, app);
-                let (app, volume, mut path) = (app.clone(), volume.clone(), path.clone());
-                if Path::new(&path).is_dir() {
-                    let folder = Path::new(&path).join(format!("{}-{}", app, volume));
-                    path = folder.display().to_string();
-                }
-                state.start(title, |target, _| async move {
-                    let mut client = target.connect().await?;
-                    let mut node = apps::node_of(&mut client, &app, &target.token).await?;
-                    apps::pull(&mut node, &app, &volume, &path).await
-                });
-            }
-            if ui.button("Copy this path into volume...").clicked() {
-                let text = if replace {
-                    "The files that are in the volume now are deleted."
-                } else {
-                    "This only works if the volume is still empty."
-                };
-                state.ask(
-                    format!("Copy '{}' into {} of {}?", path, volume, app),
-                    format!("{} The app is stopped for a moment.", text),
-                    "Copy",
-                    Box::new(move |state| {
-                        let title = format!("Copy files into {} of {}", volume, app);
-                        state.start(title, |target, _| async move {
-                            let mut client = target.connect().await?;
-                            let mut node = apps::node_of(&mut client, &app, &target.token).await?;
-                            apps::push(&mut node, &app, &volume, &path, replace).await
-                        });
-                    }),
-                );
-            }
-        });
-    });
 }

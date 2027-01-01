@@ -57,7 +57,14 @@ To install your own changes, run `./install.sh` in the repository again. It keep
 
 The PC does not have to be a node, but it has to be on the same tailnet. Enter the Tailscale address of any node, and the token from `~/.undergrid/token` on that node. The token is saved in the same place on this PC, so only do this on a PC you trust.
 
-Windows warns about the program the first time, since it is not signed. On Linux, "Browse..." needs a desktop with file dialogs, like GNOME or KDE. You can always type the path.
+Open an app to look inside of it on whichever machine it runs
+- **Settings:** the `.env` and the other files it was deployed with. Saving deploys the app again.
+- **Files:** look at the files in its volumes and edit text files up to 1 MB. The app stays on.
+- **Commands:** run a command inside of one of its containers. For a database, use the tool that is in its container, like `psql -U <user> -c "select * from items limit 20"` for Postgres.
+
+The folder you deployed from does not change, so use "Save to folder" after you changed the settings. If something went wrong with the data, the way back is the last [copy](#copies-of-apps).
+
+Windows warns about the program the first time, since it is not signed. On Linux without a full desktop, and on WSL, install `zenity` for "Browse...", or type the path.
 
 On WSL, resizing the window can close the program with `Broken pipe`. Start it without Wayland instead
 ```

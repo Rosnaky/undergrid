@@ -1,11 +1,11 @@
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path},
 };
 
-use flate2::{Compression, write::GzEncoder};
-use tar::{Builder, Header, HeaderMode};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use tar::{Archive, Builder, Header, HeaderMode};
 use tokio::{io::AsyncRead, task::JoinHandle};
 use tokio_util::io::SyncIoBridge;
 
@@ -48,6 +48,64 @@ fn add(tar: &mut Builder<GzEncoder<Vec<u8>>>, dir: &Path, path: &Path) -> Result
     }
     header.set_size(data.len() as u64);
     tar.append_data(&mut header, path, &data[..])?;
+    Ok(())
+}
+
+/// A file or folder in the bundle of an app
+#[derive(Clone)]
+pub struct BundledFile {
+    header: Header,
+    pub path: String,
+    pub data: Vec<u8>,
+}
+
+impl BundledFile {
+    pub fn new(path: &str, data: &[u8]) -> Self {
+        let mut header = Header::new_gnu();
+        header.set_mode(0o600);
+        Self {
+            header,
+            path: path.to_string(),
+            data: data.to_vec(),
+        }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.header.entry_type().is_dir()
+    }
+}
+
+pub fn read_bundle(bundle: &[u8]) -> Result<Vec<BundledFile>, Error> {
+    let mut files = vec![];
+    for entry in Archive::new(GzDecoder::new(bundle)).entries()? {
+        let mut entry = entry?;
+        let mut data = vec![];
+        entry.read_to_end(&mut data)?;
+        files.push(BundledFile {
+            header: entry.header().clone(),
+            path: entry.path()?.to_string_lossy().replace('\\', "/"),
+            data,
+        });
+    }
+    Ok(files)
+}
+
+/// Owners and permissions stay the same
+pub fn write_bundle(files: &[BundledFile]) -> Result<Vec<u8>, Error> {
+    let mut tar = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    for file in files {
+        let mut header = file.header.clone();
+        header.set_size(file.data.len() as u64);
+        tar.append_data(&mut header, &file.path, &file.data[..])?;
+    }
+    Ok(tar.into_inner()?.finish()?)
+}
+
+/// Write the files of an app to a folder, and replace those with the same name
+pub fn save_to(files: &[BundledFile], dir: &str) -> Result<(), Error> {
+    fs::create_dir_all(dir)?;
+    let bundle = write_bundle(files)?;
+    Archive::new(GzDecoder::new(&bundle[..])).unpack(dir)?;
     Ok(())
 }
 
@@ -130,7 +188,7 @@ pub async fn unpack(file: &str, dir: &str) -> Result<(), Error> {
 
 /// Writes as many files as possible, for example without the links on Windows
 fn unpack_all(file: File, dir: &Path) -> Result<(), Error> {
-    let mut archive = tar::Archive::new(file);
+    let mut archive = Archive::new(file);
     // Names that only differ in case are the same file on Windows and macOS
     archive.set_overwrite(false);
     let mut problems = vec![];
@@ -199,7 +257,23 @@ mod tests {
         assert!(pipe.unwrap().success());
         let paths = ["./config", ".env"].map(String::from);
         let bundle = bundle(&dir, &paths).unwrap();
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bundle[..]));
+        let mut files = read_bundle(&bundle).unwrap();
+        let env = files.iter_mut().find(|f| f.path == ".env").unwrap();
+        env.data = b"A=longer".to_vec();
+        let bundle = write_bundle(&files).unwrap();
+        let files = read_bundle(&bundle).unwrap();
+        let env = files.iter().find(|f| f.path == ".env").unwrap();
+        assert_eq!(env.data, b"A=longer");
+        assert_eq!(files.iter().filter(|f| f.is_dir()).count(), 2);
+
+        let saved = root.join("saved");
+        fs::create_dir(&saved).unwrap();
+        fs::write(saved.join(".env"), "A=old").unwrap();
+        save_to(&files, saved.to_str().unwrap()).unwrap();
+        assert_eq!(fs::read(saved.join(".env")).unwrap(), b"A=longer");
+        assert!(saved.join("config/run.sh").exists());
+
+        let mut archive = Archive::new(GzDecoder::new(&bundle[..]));
         let mut names = vec![];
         for entry in archive.entries().unwrap() {
             let entry = entry.unwrap();
@@ -228,7 +302,7 @@ mod tests {
         let mut data = Vec::new();
         reader.read_to_end(&mut data).await.unwrap();
         task.await.unwrap().unwrap();
-        for entry in tar::Archive::new(&data[..]).entries().unwrap() {
+        for entry in Archive::new(&data[..]).entries().unwrap() {
             assert!(!entry.unwrap().header().entry_type().is_gnu_sparse());
         }
         let (file, copy) = (root.join("a.tar"), root.join("copy"));
