@@ -7,9 +7,10 @@ use std::{
 use mesh::{
     transfer::{next_part, send_part},
     undergrid::{
-        App, AppAction, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource, NextCopyRequest,
-        NextCopyResponse, NodeCopies, RemoveAppRequest, Restore, RestoreAppRequest, VolumeData,
-        next_copy_response::Order, node_agent_server::NodeAgent, volume_data::Part,
+        App, AppAction, ChangeAppRequest, ChangeAppResponse, CopyInfo, CopySource,
+        ForgetNodeRequest, NextCopyRequest, NextCopyResponse, NodeCopies, RemoveAppRequest,
+        Restore, RestoreAppRequest, VolumeData, next_copy_response::Order,
+        node_agent_server::NodeAgent, volume_data::Part,
     },
 };
 use raft::Role;
@@ -610,23 +611,31 @@ impl NodeAgentService {
     /// Start apps on another node if theirs is `gone` for too long. A new leader starts to count
     /// again, so the old node had enough time to stop them
     pub async fn recover_lost_apps(&self, gone: &mut HashMap<String, Instant>) {
-        let lost: Vec<App> = {
+        let (lost, mut pair) = {
             let s = self.state.read().await;
+            let is_leader = matches!(s.raft.role, Role::Leader);
+            // Two nodes lose their leader if one is gone, so the other has to decide alone
+            let pair = match &s.raft.peers[..] {
+                [peer] if s.raft.leader_id.is_none() && s.is_small() => Some(peer.node_id.clone()),
+                _ => None,
+            };
             let apps = s.orchestrator.apps.values();
             let lost = apps.filter(|a| {
-                matches!(s.raft.role, Role::Leader)
-                    && a.running
+                a.running
                     && a.auto_recover_minutes.is_some()
                     && !a.node_id.is_empty()
-                    && s.hostname_and_addr(&a.node_id).is_none()
+                    && match &pair {
+                        Some(peer) => a.node_id == *peer,
+                        None => is_leader && s.hostname_and_addr(&a.node_id).is_none(),
+                    }
             });
-            lost.cloned().collect()
+            (lost.cloned().collect::<Vec<App>>(), pair)
         };
         gone.retain(|id, _| lost.iter().any(|a| a.node_id == *id));
 
         let mut recoveries = HashMap::new();
         for app in lost {
-            let since = gone.entry(app.node_id).or_insert_with(Instant::now);
+            let since = gone.entry(app.node_id.clone()).or_insert_with(Instant::now);
             let minutes = u64::from(app.auto_recover_minutes.unwrap_or_default());
             let left = Duration::from_secs(60 * minutes).saturating_sub(since.elapsed());
             if !left.is_zero() {
@@ -638,9 +647,19 @@ impl NodeAgentService {
                 app_id: app.id.clone(),
                 ..Default::default()
             };
-            let error = match self.bring_back(request).await {
-                Ok(response) => response.into_inner().error,
-                Err(e) => message(e),
+            let result = match &pair {
+                Some(peer) => self.leave_pair(peer, &app).await,
+                None => Ok(()),
+            };
+            if result.is_ok() {
+                pair = None;
+            }
+            let error = match result {
+                Ok(()) => match self.bring_back(request).await {
+                    Ok(response) => response.into_inner().error,
+                    Err(e) => message(e),
+                },
+                Err(e) => e,
             };
             if error.is_empty() {
                 tracing::warn!(app = %app.id, "Node is gone, app starts on another one");
@@ -650,6 +669,39 @@ impl NodeAgentService {
             }
         }
         self.state.write().await.recoveries = recoveries;
+    }
+
+    /// Remove the only other node and become the leader, if this one can run the app
+    async fn leave_pair(&self, peer: &str, app: &App) -> Result<(), String> {
+        let copies = self.list_own_copies().await;
+        if !copies
+            .iter()
+            .any(|c| key(c) == (app.id.clone(), app.created_ms))
+        {
+            return Err("No online machine has a copy of this app".to_string());
+        }
+        {
+            let s = self.state.read().await;
+            if !s.has_room(&s.raft.node_id, app) {
+                return Err(no_room(&s.hostname));
+            }
+        }
+        let request = ForgetNodeRequest {
+            node: peer.to_string(),
+        };
+        let response = self.forget_node(Request::new(request)).await;
+        let response = response.map_err(message)?.into_inner();
+        if !response.success {
+            return Err(response.error);
+        }
+        let start = Instant::now();
+        while !matches!(self.state.read().await.raft.role, Role::Leader) {
+            if start.elapsed() > REMOVE_TIMEOUT {
+                return Err("This node did not become the leader".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
     }
 
     /// Start a removed app, or one whose node is gone, from its newest copy
@@ -735,7 +787,11 @@ impl NodeAgentService {
                 })
             };
             let mut nodes = s.free_resources();
-            nodes.retain(|n| target.as_ref().is_none_or(|id| *id == n.node_id));
+            nodes.retain(|n| match &target {
+                Some(id) => *id == n.node_id,
+                // It could have been removed just now
+                None => s.hostname_and_addr(&n.node_id).is_some(),
+            });
             let holders = nodes.iter().filter(|n| holds(&n.node_id)).cloned();
             let holders: Vec<_> = holders.collect();
             (nodes, holders)

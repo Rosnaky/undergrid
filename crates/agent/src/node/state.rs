@@ -228,14 +228,19 @@ impl NodeState {
         self.last_synced = Some((SystemTime::now(), Instant::now()));
     }
 
+    /// Whether there are at most two nodes. A third one can be asleep and come back.
+    /// shortcut: it only counts for a day, save which nodes are gone if they sleep for longer
+    pub fn is_small(&self) -> bool {
+        self.raft.peers.len() < 2 && self.raft.last_day_of_three + 1 < today()
+    }
+
     /// Whether the other nodes may soon start this app, since they do not reach this one
     pub fn is_cut_off(&self, app: &App) -> bool {
         let Some(minutes) = app.auto_recover_minutes else {
             return false;
         };
-        // Two nodes cannot tell which of them is cut off. A third one can be asleep and come back.
-        // shortcut: it only counts for a day, save which nodes are gone if they sleep for longer
-        if self.raft.peers.len() < 2 && self.raft.last_day_of_three + 1 < today() {
+        // Two nodes cannot tell which of them is cut off
+        if self.is_small() {
             return false;
         }
         // One minute to stop the app

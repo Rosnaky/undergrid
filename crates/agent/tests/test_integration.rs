@@ -4388,6 +4388,79 @@ async fn reports_of_moved_apps_are_forgotten() {
 }
 
 #[tokio::test]
+async fn last_node_of_two_takes_over_the_apps() {
+    use mesh::undergrid::{App, CopyInfo};
+    use std::collections::HashMap;
+
+    let a = start_node("A", allocate_port()).await;
+    let b = start_node("B", allocate_port()).await;
+    wire_peers(&[&a, &b]).await;
+    let dir = temp_dir();
+    a.state.write().await.load(&dir).unwrap();
+    set_fake_resources(&a.state).await;
+    let pool = ClientPool::new(test_token());
+    let service = NodeAgentService::new(a.state.clone(), pool.clone());
+    let app = |id: &str| App {
+        id: id.to_string(),
+        node_id: "B".to_string(),
+        running: true,
+        auto_recover_minutes: Some(10),
+        created_ms: 1,
+        cpu_cores: 0.1,
+        memory_bytes: 1000,
+        ..Default::default()
+    };
+    let add = async |id: &str| {
+        let mut s = a.state.write().await;
+        s.orchestrator.apps.insert(id.to_string(), app(id));
+    };
+    let long_ago = Instant::now() - Duration::from_secs(601);
+    let mut gone = HashMap::from([("B".to_string(), long_ago)]);
+    let problem = async |id: &str| a.state.read().await.recoveries[id].clone();
+
+    // A third node that is asleep could come back and elect a leader with the other one
+    add("empty").await;
+    let today = agent::orchestrator::now_ms() / 86_400_000;
+    a.state.write().await.raft.last_day_of_three = today - 1;
+    service.recover_lost_apps(&mut gone).await;
+    assert!(a.state.read().await.recoveries.is_empty());
+    a.state.write().await.raft.last_day_of_three = today - 2;
+    gone.insert("B".to_string(), long_ago);
+
+    // The other node stays if nothing can be recovered
+    service.recover_lost_apps(&mut gone).await;
+    assert!(problem("empty").await.contains("has a copy"));
+    let copies = a.state.read().await.copies_dir();
+    std::fs::create_dir_all(&copies).unwrap();
+    let copy = CopyInfo {
+        app_id: "web".to_string(),
+        created_ms: 1,
+        taken_ms: 5,
+        bytes: 1,
+    };
+    std::fs::write(agent::apps::copies::path(&copies, &copy), "x").unwrap();
+    add("web").await;
+    service.recover_lost_apps(&mut gone).await;
+    assert!(problem("web").await.contains("still running"));
+    assert_eq!(a.state.read().await.raft.peers.len(), 1);
+
+    shutdown_node(b);
+    sleep(Duration::from_millis(200)).await;
+    let states = [&a.state];
+    let ticks = run_raft_ticks(&states, &pool, Duration::from_millis(4000));
+    tokio::join!(service.recover_lost_apps(&mut gone), ticks);
+    {
+        let s = a.state.read().await;
+        assert!(s.raft.peers.is_empty(), "{:?}", s.recoveries);
+        assert_eq!(s.orchestrator.apps["web"].node_id, "A");
+        assert_eq!(s.orchestrator.apps["empty"].node_id, "B");
+        assert!(!s.recoveries.contains_key("web"));
+    }
+    shutdown_node(a);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn app_that_waits_for_its_copy_can_be_moved() {
     use mesh::undergrid::{App, MoveAppRequest, Restore, node_agent_server::NodeAgent};
     use tonic::Request;
