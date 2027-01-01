@@ -4102,6 +4102,8 @@ async fn old_copies_do_not_replace_newer_ones() {
         id: "test".to_string(),
         node_id: "gone".to_string(),
         created_ms: 1,
+        cpu_cores: 0.1,
+        memory_bytes: 1000,
         ..Default::default()
     };
     let mut s = leader.state.write().await;
@@ -4210,6 +4212,8 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         running: id != "stopped",
         auto_recover_minutes: minutes,
         created_ms: 1,
+        cpu_cores: 0.1,
+        memory_bytes: 1000,
         ..Default::default()
     };
     let copy = |id: &str| CopyInfo {
@@ -4259,6 +4263,15 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         assert!(s.recoveries["empty"].contains("has a copy"));
     }
 
+    for minutes in [0, 2, 3] {
+        let app = app("minimum", Some(minutes));
+        let mut o = Orchestrator::new(DrfScheduler);
+        assert_eq!(o.deploy_app(app.clone()).is_ok(), minutes == 3);
+        let result = o.bring_back(app, Some("gone".to_string()), [&[], &[]]);
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error.contains("at least 3"), minutes != 3, "{}", error);
+    }
+
     // The old node would not know a new setting
     {
         let s = leader.state.read().await;
@@ -4283,6 +4296,14 @@ async fn apps_of_lost_nodes_start_elsewhere() {
     assert!(s.is_cut_off(&auto));
     assert!(!s.is_cut_off(&app("auto", Some(4))));
     assert!(!s.is_cut_off(&app("auto", None)));
+    // A healthy node that waits for a big update stays in contact
+    let newer = raft::DataVersion {
+        term: 1000,
+        index: 1,
+    };
+    assert!(!s.is_up_to_date(newer));
+    s.last_synced = Some((clock - secs(50), now - secs(50)));
+    assert!(s.is_up_to_date(newer));
     // The clock was set back
     s.last_synced = Some((clock + secs(1000), now - secs(130)));
     assert!(s.is_cut_off(&auto));

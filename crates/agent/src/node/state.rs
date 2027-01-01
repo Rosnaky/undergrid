@@ -240,13 +240,23 @@ impl NodeState {
         }
         // One minute to stop the app
         let limit = Duration::from_secs(60 * u64::from(minutes.saturating_sub(1)));
-        match self.last_synced {
-            // The clock can be set back
-            Some((time, instant)) => {
-                instant.elapsed().max(time.elapsed().unwrap_or_default()) >= limit
-            }
+        match self.since_contact() {
+            Some(time) => time >= limit,
             None => self.uptime_secs() > SYNC_TIMEOUT_SECS,
         }
+    }
+
+    fn since_contact(&self) -> Option<Duration> {
+        // The clock can be set back
+        let (time, instant) = self.last_synced?;
+        Some(instant.elapsed().max(time.elapsed().unwrap_or_default()))
+    }
+
+    /// Whether a message of the leader counts as contact. After a longer time without it,
+    /// this node needs the newest apps first, since they may have started elsewhere
+    pub fn is_up_to_date(&self, version: DataVersion) -> bool {
+        self.raft.data_version >= version
+            || (self.since_contact()).is_some_and(|t| t.as_secs() < SYNC_TIMEOUT_SECS)
     }
 
     /// Whether the node of an app can still hear that it has to stop the app earlier

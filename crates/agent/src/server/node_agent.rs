@@ -389,7 +389,7 @@ impl NodeAgent for NodeAgentService {
         ) {
             if req
                 .data_version
-                .is_some_and(|v| state.raft.data_version >= v.into())
+                .is_some_and(|v| state.is_up_to_date(v.into()))
             {
                 state.record_contact();
             }

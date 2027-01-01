@@ -121,10 +121,12 @@ impl NodeAgentService {
                 .iter()
                 .any(|a| (&a.id, a.created_ms) == (&k.0, k.1))
         });
-        let mut s = self.state.write().await;
+        let mut guard = self.state.write().await;
+        let s = &mut *guard;
+        let (apps, node_id) = (&s.orchestrator.apps, &s.raft.node_id);
         s.copy_errors
-            .retain(|id, _| own_apps.iter().any(|a| a.id == *id));
-        drop(s);
+            .retain(|id, _| apps.get(id).is_some_and(|a| a.node_id == *node_id));
+        drop(guard);
         for app in own_apps {
             let k = (app.id.clone(), app.created_ms);
             let is_due = match attempts.get_mut(&k) {

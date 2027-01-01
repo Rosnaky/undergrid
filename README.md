@@ -215,18 +215,7 @@ undergrid --node http://<NODE_IP>:7070 app recover <app> --to <hostname>
 ```
 Without `--to`, a node that already has the copy is preferred. In the window, use "Move to" of the app, as for any other move. With 2 nodes this also removes the old one from the cluster, since nothing can change otherwise. If the old machine comes back, it stops the app but keeps its old volumes until you delete them with `docker volume rm`.
 
-#### Recovering automatically
-Add this to `undergrid.toml` and deploy the app again, then it starts from its newest copy on another node once its node is gone for 10 minutes
-```toml
-auto_recover_minutes = 10
-```
-The minimum is 3. Changes since the copy are lost, so choose more than a reboot takes. `app status` shows when it starts, or why it cannot.
-
-The setting cannot be added or lowered while the node of the app is offline.
-
-So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. A machine that wakes up from sleep can run them for a few more seconds, and one that boots without a network for about a minute. This needs at least 3 nodes, and all of them have to run a version that knows the setting. A third node that is off still counts for a day.
-
-If a node cannot bring the data back, for example because of such old volumes, `app status` says why. Pick another node with `app move`.
+If a node cannot bring the data back, for example because of such old volumes, `app status` says why. After 10 minutes the app goes to another node with room, or pick one with `app move`.
 
 `app remove` makes a last copy and deletes the volumes. With `--keep-volumes` they stay on the node instead. It asks first, `--yes` skips the question. Start a removed app again with its old settings and data, or with new settings from a folder
 ```
@@ -238,6 +227,17 @@ undergrid --node http://<NODE_IP>:7070 app deploy path/to/folder --data last
 If two copies of an app in a row fail, the node waits 6 hours or until the next deploy before it pauses the app again.
 
 Copies are not encrypted, so everyone with access to a node can read the data of all apps. After a change of the cluster token, removed apps can only be started with `app deploy --data last`.
+
+#### Recovering automatically
+Add this to `undergrid.toml` and deploy the app again, then it starts from its newest copy on another node once its node is gone for 10 minutes
+```toml
+auto_recover_minutes = 10
+```
+The minimum is 3. Changes since the copy are lost, so choose more than a reboot takes. `app status` shows when it starts, or why it cannot.
+
+The setting cannot be added or lowered while the node of the app is offline.
+
+So that it does not run twice, a node that does not reach the majority stops these apps one minute earlier, and starts them again once it does. If your home network fails for that long, they stop everywhere. A machine that wakes up from sleep can run them for a few more seconds, and one that boots without a network for about a minute. This needs at least 3 nodes, and all of them have to run a version that knows the setting. A third node that is off still counts for a day.
 
 ## Submitting a job
 A job is a TOML file listing Docker tasks and what each one needs. Tasks with `depends_on` wait for their dependencies to finish; everything else runs in parallel across the cluster.

@@ -352,7 +352,12 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
             if let Some(app) = app.as_mut().filter(|_| is_cut_off) {
                 app.running = false;
             }
-            let deployment = app.as_ref().map(deployment).unwrap_or_default();
+            let mut deployment = app.as_ref().map(deployment).unwrap_or_default();
+            let is_restoring = app.as_ref().is_some_and(|a| needs_restore(&root, a));
+            if is_restoring {
+                // Problems with the copy do not count once the data is there
+                deployment.push_str(" restore");
+            }
             let waiting = retries
                 .get(&id)
                 .is_some_and(|r| r.deployment == deployment && r.at > Instant::now());
@@ -373,10 +378,14 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                 .map(|((_, name), _)| name.clone())
                 .collect();
             let (root, token) = (root.clone(), token.clone());
+            let restore_failed = is_restoring && state.read().await.copy_errors.contains_key(&id);
             tasks.spawn(async move {
                 let _lock = lock;
-                let result =
+                let mut result =
                     update(&root, port, &token, &id, app.as_ref(), &restarted_lately).await;
+                if restore_failed && let Ok(update) = &mut result {
+                    update.is_broken = Some(true);
+                }
                 (id, deployment, result)
             });
         }
