@@ -154,6 +154,8 @@ impl NodeAgentService {
     }
 
     pub(super) async fn move_app_away(&self, req: MoveAppRequest) -> Result<(), Status> {
+        // Nothing can change without a leader, so do not stop the app for it
+        self.leader().await?;
         let _lock = self.lock_app(&req.app_id).await?;
         let (app, data) = self.app_here(&req.app_id).await?;
         let dir = self.state.read().await.apps_dir();

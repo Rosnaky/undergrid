@@ -84,7 +84,7 @@ impl NodeAgentService {
     }
 
     /// Client for the leader, or None if this node leads
-    async fn leader(&self) -> Result<Option<Client>, Status> {
+    pub(super) async fn leader(&self) -> Result<Option<Client>, Status> {
         let addr = {
             let s = self.state.read().await;
             if matches!(s.raft.role, Role::Leader) {

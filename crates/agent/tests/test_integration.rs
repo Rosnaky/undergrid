@@ -3758,8 +3758,16 @@ volumes: {data: {}}
     }
     assert_eq!((&status.hostname, status.online), (&old_hostname, false));
     assert_eq!(status.address, "");
-    let cluster = client.get_nodes(GetNodesRequest {}).await.unwrap();
-    assert_eq!(cluster.into_inner().leader_id, None);
+    let mut leader_id = Some(String::new());
+    for _ in 0..50 {
+        let cluster = client.get_nodes(GetNodesRequest {}).await.unwrap();
+        leader_id = cluster.into_inner().leader_id;
+        if leader_id.is_none() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(leader_id, None);
     let forget = ForgetNodeRequest {
         node: nodes[old].node_id.clone(),
     };
@@ -4092,7 +4100,9 @@ async fn old_copies_do_not_replace_newer_ones() {
 
 #[tokio::test]
 async fn apps_are_listed_without_a_leader() {
-    use mesh::undergrid::{App, GetAppsRequest, node_agent_server::NodeAgent};
+    use mesh::undergrid::{
+        App, GetAppsRequest, MoveAppRequest, RemoveAppRequest, node_agent_server::NodeAgent,
+    };
     use tonic::Request;
 
     let a = start_node("A", allocate_port()).await;
@@ -4128,6 +4138,20 @@ async fn apps_are_listed_without_a_leader() {
     let mut attempts = Default::default();
     service.copy_own_apps(&mut attempts, Duration::ZERO).await;
     assert_eq!(a.state.read().await.copy_errors.len(), 1);
+
+    // The app would be stopped for nothing
+    let request = RemoveAppRequest {
+        app_id: "a".to_string(),
+        keep_volumes: false,
+    };
+    let removed = service.remove_app(Request::new(request)).await;
+    assert_eq!(removed.unwrap_err().code(), tonic::Code::Unavailable);
+    let request = MoveAppRequest {
+        app_id: "a".to_string(),
+        hostname: "B".to_string(),
+    };
+    let moved = service.move_app(Request::new(request)).await;
+    assert_eq!(moved.unwrap_err().code(), tonic::Code::Unavailable);
     shutdown_node(a);
 }
 
