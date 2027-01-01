@@ -275,7 +275,7 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                     retries.insert(
                         id.clone(),
                         Retry {
-                            deployment,
+                            deployment: deployment.clone(),
                             failures,
                             at,
                         },
@@ -306,6 +306,7 @@ pub async fn run_apps(state: Arc<RwLock<NodeState>>, token: Token) {
                     services,
                     error,
                     failing,
+                    deployment,
                 },
             );
         }

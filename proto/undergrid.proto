@@ -330,6 +330,8 @@ message AppReport {
     string error = 4;
     // Restarting did not help
     bool failing = 5;
+    // Which version of the app this is about
+    string deployment = 6;
 }
 
 message DeployAppRequest {

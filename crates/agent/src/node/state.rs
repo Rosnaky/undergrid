@@ -19,6 +19,7 @@ use tokio::{
 };
 
 use crate::{
+    apps::deployment,
     config::DEFAULT_COPY_SPACE_GB,
     defines::{DISK_TIMEOUT, QUORUM_TIMEOUT_MS, SYNC_TIMEOUT_SECS},
     node::storage::Storage,
@@ -480,7 +481,11 @@ impl NodeState {
     /// Whether the app does not recover on this node
     pub fn is_failing(&self, app_id: &str, node_id: &str) -> bool {
         let report = self.app_reports.get(app_id);
-        report.is_some_and(|r| r.failing && r.node_id == node_id)
+        let app = self.orchestrator.apps.get(app_id);
+        // A new version has to fail first. While a copy is brought back there is more at the end
+        report.zip(app).is_some_and(|(r, app)| {
+            r.failing && r.node_id == node_id && r.deployment.starts_with(&deployment(app))
+        })
     }
 
     pub fn has_room(&self, node_id: &str, app: &App) -> bool {

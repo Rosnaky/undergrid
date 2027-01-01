@@ -3319,12 +3319,14 @@ volumes: {data: {}}
     // It moves by itself if it does not recover
     let deadline = Instant::now() + Duration::from_secs(40);
     while place().await.node_id == nodes[old].node_id && Instant::now() < deadline {
+        let deployment = agent::apps::deployment(&place().await);
         // The real check of the app replaces the report
         for node in &nodes {
             let report = mesh::undergrid::AppReport {
                 app_id: "test".to_string(),
                 node_id: nodes[old].node_id.clone(),
                 failing: true,
+                deployment: deployment.clone(),
                 ..Default::default()
             };
             let mut s = node.state.write().await;
@@ -4471,6 +4473,15 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         agent::node::runner::handle_orchestrator_tick(&leader.state, &pool).await;
         let s = leader.state.read().await;
         assert_eq!(s.moving_apps.contains_key("failing"), moves);
+    }
+
+    // Its report is about the version before
+    {
+        let mut s = leader.state.write().await;
+        assert!(s.is_failing("failing", &leader.node_id));
+        let app = s.orchestrator.apps.get_mut("failing").unwrap();
+        app.bundle = vec![1; 24];
+        assert!(!s.is_failing("failing", &leader.node_id));
     }
 
     for minutes in [0, 2, 3] {
