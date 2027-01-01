@@ -48,6 +48,7 @@ pub enum Data {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct AppFile {
     app: AppDef,
 }
@@ -748,6 +749,7 @@ mod tests {
             (r#""x""#, r#""y""#, "id of an app"),
             (r#""ab""#, r#""new""#, "from its folder"),
             ("gpu", "gpus", "unknown field"),
+            ("[app]", "gpu = true\n[app]", "unknown field"),
         ] {
             assert!(change(from, to).unwrap_err().contains(error));
         }
