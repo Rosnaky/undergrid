@@ -300,19 +300,21 @@ impl NodeAgentService {
     }
 
     async fn own_copies(&self) -> NodeCopies {
-        let (dir, limit_bytes, errors, others) = {
+        let (dir, limit_bytes, errors, others, apps_dir, port) = {
             let s = self.state.read().await;
             let others = s.orchestrator.apps.values();
             let others = others.filter(|a| a.node_id != s.raft.node_id);
             let others: Vec<String> = others.map(|a| a.id.clone()).collect();
-            (s.copies_dir(), s.copy_limit, s.copy_errors.clone(), others)
+            (
+                s.copies_dir(),
+                s.copy_limit,
+                s.copy_errors.clone(),
+                others,
+                s.apps_dir(),
+                s.port,
+            )
         };
-        let mut older_data = vec![];
-        for id in others {
-            if self.app_data(&id).await.check_room().await.is_err() {
-                older_data.push(id);
-            }
-        }
+        let older_data = crate::apps::data::refused(&apps_dir, port, others).await;
         // It does not exist before the first copy
         let _ = fs::create_dir_all(&dir);
         NodeCopies {
@@ -834,7 +836,10 @@ impl NodeAgentService {
         let error = &mut response.get_mut().error;
         if !error.is_empty() && !refusing.is_empty() {
             let nodes = refusing.join(", ");
-            *error += &format!(". Older data of this app is still on {}", nodes);
+            *error += &format!(
+                ". Older data of this app is still on {}, or Docker does not work there",
+                nodes
+            );
         }
         Ok(response)
     }

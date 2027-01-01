@@ -3946,7 +3946,15 @@ volumes: {data: {}}
         created_ms: copy.created_ms,
         ..Default::default()
     };
-    let restored = client.restore_app(restore.clone()).await.unwrap();
+    // Only used if it is chosen
+    let refused = client.restore_app(restore.clone()).await.unwrap();
+    let refused = refused.into_inner().error;
+    assert!(refused.contains("Older data"), "{}", refused);
+    let chosen = RestoreAppRequest {
+        node: Some(nodes[new].node_id.clone()),
+        ..restore.clone()
+    };
+    let restored = client.restore_app(chosen).await.unwrap();
     assert_eq!(restored.into_inner().error, "");
     let mut error = String::new();
     for _ in 0..100 {
@@ -4495,6 +4503,10 @@ async fn last_node_of_two_takes_over_the_apps() {
         }
         assert!(!s.recoveries.contains_key("web"));
     }
+
+    service.share_copies().await;
+    let reported = a.state.read().await.copies.nodes["A"].older_data.clone();
+    assert_eq!(reported, ["with-old-data"]);
 
     let mut docker = std::process::Command::new("docker");
     docker.args(["volume", "rm", &volume]).output().unwrap();

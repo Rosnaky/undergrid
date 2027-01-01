@@ -16,7 +16,7 @@ use tokio_stream::Stream;
 use tonic::Status;
 
 use crate::apps::{
-    compose::{Compose, START_TIMEOUT, docker, output},
+    compose::{Compose, START_TIMEOUT, docker, output, volume_projects},
     deployment, marker, restored_marker,
 };
 
@@ -237,6 +237,20 @@ pub fn older_data(volume: &str) -> String {
          If you do not need it, remove it there with: docker volume rm {}",
         volume
     )
+}
+
+/// The apps for which `make_room` would refuse, all of them if Docker does not answer
+pub async fn refused(root: &Path, port: u16, mut ids: Vec<String>) -> Vec<String> {
+    if ids.is_empty() {
+        return ids;
+    }
+    if let Ok(projects) = volume_projects().await {
+        ids.retain(|id| {
+            let data = AppData::new(root, port, id);
+            data.spare().is_none() && projects.contains(data.compose.project())
+        });
+    }
+    ids
 }
 
 /// Apps with a spare copy that is at least this old

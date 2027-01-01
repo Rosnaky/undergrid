@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -32,6 +32,10 @@ pub struct Config {
 impl Compose {
     pub fn new(project: String, dir: PathBuf) -> Self {
         Self { project, dir }
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
     }
 
     /// Replace the folder with the files of a bundle
@@ -217,6 +221,17 @@ fn pairs(text: &[u8]) -> impl Iterator<Item = (String, String)> {
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect::<Vec<_>>()
         .into_iter()
+}
+
+/// Projects that have volumes in Docker
+pub async fn volume_projects() -> Result<HashSet<String>, String> {
+    let mut cmd = docker();
+    cmd.args(["volume", "ls", "--filter"])
+        .arg("label=com.docker.compose.project")
+        .args(["--format", "{{.Label \"com.docker.compose.project\"}}"]);
+    let projects = output(cmd, None, TIMEOUT).await?;
+    let projects = String::from_utf8_lossy(&projects);
+    Ok(projects.lines().map(str::to_string).collect())
 }
 
 pub async fn output(
