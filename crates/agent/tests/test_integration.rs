@@ -4268,6 +4268,22 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         assert!(s.recoveries["empty"].contains("has a copy"));
     }
 
+    // The only node with a copy still has old volumes
+    {
+        let mut s = leader.state.write().await;
+        let blocked = app("blocked", Some(10));
+        s.orchestrator.apps.insert(blocked.id.clone(), blocked);
+        let node = s.copies.nodes.get_mut(&other.node_id).unwrap();
+        node.copies.push(copy("blocked"));
+        node.older_data.push("blocked".to_string());
+    }
+    let ticks = run_raft_ticks(&states, &pool, Duration::from_millis(2000));
+    tokio::join!(service.recover_lost_apps(&mut gone), ticks);
+    {
+        let s = leader.state.read().await;
+        assert_ne!(s.orchestrator.apps["blocked"].node_id, other.node_id);
+    }
+
     for minutes in [0, 2, 3] {
         let app = app("minimum", Some(minutes));
         let mut o = Orchestrator::new(DrfScheduler);
@@ -4436,6 +4452,11 @@ async fn last_node_of_two_takes_over_the_apps() {
     // After a restart this node may not know the newest apps
     service.recover_lost_apps(&mut gone).await;
     assert!(problem("empty").await.contains("off or asleep"));
+    let clock = std::time::SystemTime::now() - Duration::from_secs(600);
+    a.state.write().await.last_synced = Some((clock, tokio::time::Instant::now()));
+    service.recover_lost_apps(&mut gone).await;
+    assert!(problem("empty").await.contains("off or asleep"));
+    a.state.write().await.last_synced = None;
     a.state.write().await.record_contact();
 
     // The other node stays if nothing can be recovered

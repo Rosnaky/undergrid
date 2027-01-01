@@ -241,7 +241,7 @@ So that it does not run twice, a node that does not reach the majority stops the
 
 Two nodes cannot tell whether the other one is off or only the connection between them is lost, so none of them stops its apps. The one that is left removes the other from the cluster and starts its apps, which **can run twice** until the connection is back. Then one of them stops and only keeps its volumes. A third node avoids this, and does not have to run apps itself. It still counts for a day after it was last online.
 
-A node that was off or asleep since it last reached the other one does not take over, since its list of apps may be old. An app whose old volumes are still on the node that is left stays offline too.
+A node that was off or asleep since it last reached the other one does not take over, since its list of apps may be old. Nodes that still have old volumes of an app are left out. If no other node has room, the app waits for its old node.
 
 With 5 or more nodes, apps can also run twice if several nodes were turned off one after another and then come back without reaching the rest.
 

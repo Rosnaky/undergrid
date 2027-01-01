@@ -300,10 +300,19 @@ impl NodeAgentService {
     }
 
     async fn own_copies(&self) -> NodeCopies {
-        let (dir, limit_bytes, errors) = {
+        let (dir, limit_bytes, errors, others) = {
             let s = self.state.read().await;
-            (s.copies_dir(), s.copy_limit, s.copy_errors.clone())
+            let others = s.orchestrator.apps.values();
+            let others = others.filter(|a| a.node_id != s.raft.node_id);
+            let others: Vec<String> = others.map(|a| a.id.clone()).collect();
+            (s.copies_dir(), s.copy_limit, s.copy_errors.clone(), others)
         };
+        let mut older_data = vec![];
+        for id in others {
+            if self.app_data(&id).await.check_room().await.is_err() {
+                older_data.push(id);
+            }
+        }
         // It does not exist before the first copy
         let _ = fs::create_dir_all(&dir);
         NodeCopies {
@@ -311,6 +320,7 @@ impl NodeAgentService {
             limit_bytes,
             errors,
             free_bytes: copies::usable_bytes(&dir),
+            older_data,
         }
     }
 
@@ -656,12 +666,8 @@ impl NodeAgentService {
     }
 
     async fn recover(&self, app: &App, pair: &mut Option<String>) -> Result<(), String> {
-        let is_alone = pair.is_some() || self.state.read().await.raft.peers.is_empty();
-        if is_alone {
-            // No other node could take the app, so leave it to the old one
-            self.app_data(&app.id).await.check_room().await?;
-        }
         if let Some(peer) = pair {
+            self.app_data(&app.id).await.check_room().await?;
             self.leave_pair(peer, app).await?;
             *pair = None;
         }
@@ -780,8 +786,9 @@ impl NodeAgentService {
             ..settings
         };
         app.running |= old.is_none();
+        let own_room = self.app_data(&app.id).await.check_room().await;
 
-        let (nodes, holders) = {
+        let (nodes, holders, refusing) = {
             let s = self.state.read().await;
             let target = req.node.as_deref().map(|n| s.find_node(n)).transpose();
             let target = target.map_err(failed)?;
@@ -795,20 +802,41 @@ impl NodeAgentService {
                 })
             };
             let mut nodes = s.free_resources();
-            nodes.retain(|n| match &target {
-                Some(id) => *id == n.node_id,
+            let mut refusing = vec![];
+            nodes.retain(|n| {
+                if let Some(id) = &target {
+                    return *id == n.node_id;
+                }
                 // It could have been removed just now
-                None => s.hostname_and_addr(&n.node_id).is_some(),
+                let Some((hostname, _)) = s.hostname_and_addr(&n.node_id) else {
+                    return false;
+                };
+                let is_own = n.node_id == s.raft.node_id;
+                let refuses = if is_own {
+                    own_room.is_err()
+                } else {
+                    s.has_older_data(&n.node_id, &app.id)
+                };
+                if refuses {
+                    refusing.push(hostname);
+                }
+                !refuses
             });
             let holders = nodes.iter().filter(|n| holds(&n.node_id)).cloned();
             let holders: Vec<_> = holders.collect();
-            (nodes, holders)
+            (nodes, holders, refusing)
         };
         let old_node = old.map(|a| a.node_id);
         // It is from before the app was removed
         self.state.write().await.app_reports.remove(&app.id);
-        self.change_apps(move |o| o.bring_back(app, old_node, [&holders, &nodes]))
-            .await
+        let change = self.change_apps(move |o| o.bring_back(app, old_node, [&holders, &nodes]));
+        let mut response = change.await?;
+        let error = &mut response.get_mut().error;
+        if !error.is_empty() && !refusing.is_empty() {
+            let nodes = refusing.join(", ");
+            *error += &format!(". Older data of this app is still on {}", nodes);
+        }
+        Ok(response)
     }
 }
 

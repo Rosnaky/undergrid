@@ -255,7 +255,7 @@ fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, po
         let mut nodes = s.free_resources();
         nodes.retain(|n| {
             let key = (app.id.clone(), n.node_id.clone());
-            !s.refused_moves.contains_key(&key)
+            !s.refused_moves.contains_key(&key) && !s.has_older_data(&n.node_id, &app.id)
         });
         let (Some(addr), Some(target)) = (addr, s.orchestrator.find_other_node(&app, &nodes))
         else {

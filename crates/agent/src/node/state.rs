@@ -330,6 +330,12 @@ impl NodeState {
         })
     }
 
+    /// Whether a node refuses the data of an app because of old volumes
+    pub fn has_older_data(&self, node_id: &str, app_id: &str) -> bool {
+        let node = self.copies.nodes.get(node_id);
+        node.is_some_and(|n| n.older_data.iter().any(|id| id == app_id))
+    }
+
     /// Nodes with jobs of another cluster must not join, one side would lose them
     pub fn cluster_id(&self) -> Option<&String> {
         self.cluster_id
