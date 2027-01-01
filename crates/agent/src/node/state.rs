@@ -64,8 +64,8 @@ pub struct NodeState {
     pub copy_errors: HashMap<String, String>, // app_id -> why there is no new copy
     pub copy_limit: u64,
     pub changed_apps: HashSet<String>, // got new files, maybe while they were stopped
-    pub moving_apps: HashSet<String>,  // being moved away from a node they cannot stay on
-    pub refused_moves: HashMap<(String, String), std::time::Instant>, // app_id and node_id
+    pub moving_apps: HashMap<String, String>, // app_id -> node it moves to, as its own cannot run it
+    pub refused_moves: HashMap<(String, String), (std::time::Instant, String)>, // app_id and node_id -> reason
     /// Last contact with a majority that has the same jobs and apps
     pub last_synced: Option<(SystemTime, Instant)>,
     woke_at: Option<Instant>,
@@ -139,7 +139,7 @@ impl NodeState {
             copy_errors: HashMap::new(),
             copy_limit: DEFAULT_COPY_SPACE_GB * 1_000_000_000,
             changed_apps: HashSet::new(),
-            moving_apps: HashSet::new(),
+            moving_apps: HashMap::new(),
             refused_moves: HashMap::new(),
             last_synced: None,
             woke_at: None,
@@ -447,6 +447,12 @@ impl NodeState {
         self.started_at.elapsed().as_secs()
     }
 
+    /// Whether a node has the newest jobs and apps
+    pub fn is_current(&self, node_id: &str) -> bool {
+        let version = self.replicated.get(node_id);
+        node_id == self.raft.node_id || version.is_some_and(|v| *v >= self.raft.data_version)
+    }
+
     /// True if a majority has this version of the jobs
     pub fn is_committed(&self, version: DataVersion) -> bool {
         let holders = self
@@ -480,6 +486,18 @@ impl NodeState {
     pub fn has_room(&self, node_id: &str, app: &App) -> bool {
         let nodes = self.free_resources();
         nodes.iter().any(|n| n.node_id == node_id && fits(n, app))
+    }
+
+    /// Why an app is not on a node with enough room
+    pub fn describe_move(&self, app: &App) -> String {
+        if self.moving_apps.contains_key(&app.id) {
+            return "moving to a node with enough room".to_string();
+        }
+        let mut refused = self.refused_moves.iter();
+        match refused.find(|((id, _), _)| *id == app.id) {
+            Some((_, (_, e))) => format!("its node has not enough room, but moving failed: {}", e),
+            None => "its node has not enough room, moves once another one can take it".to_string(),
+        }
     }
 
     /// Another node that can take an app with its data
@@ -550,7 +568,17 @@ impl NodeState {
 
     /// As if an app was not there
     fn free_resources_without(&self, app: Option<&App>) -> Vec<NodeResources> {
-        let reserved = (self.orchestrator).reserved_resources(app.map(|a| a.id.as_str()));
+        let without = app.map(|a| a.id.as_str());
+        let mut reserved = self.orchestrator.reserved_resources(without);
+        for (id, target) in &self.moving_apps {
+            let moving = self.orchestrator.apps.get(id);
+            if let Some(app) = moving.filter(|a| a.node_id != *target && Some(&**id) != without) {
+                let node = reserved.entry(target).or_default();
+                node.0 += app.cpu_cores;
+                node.1 = node.1.saturating_add(app.memory_bytes);
+                node.2 = node.2.saturating_add(app.disk_bytes);
+            }
+        }
         self.last_snapshot
             .iter()
             .map(|snapshot| (&self.raft.node_id, snapshot))
@@ -559,9 +587,10 @@ impl NodeState {
                 let (cpu, memory, disk) =
                     reserved.get(node_id.as_str()).copied().unwrap_or_default();
                 // It uses at most this much
-                let (app_memory, app_disk) = app
-                    .filter(|a| a.node_id == *node_id)
-                    .map_or((0, 0), |a| (a.memory_bytes, a.disk_bytes));
+                let (app_memory, app_disk) =
+                    app.filter(|a| a.node_id == *node_id).map_or((0, 0), |a| {
+                        (a.memory_bytes * u64::from(a.running), a.disk_bytes)
+                    });
                 // Tasks may not use all of their memory and disk yet
                 NodeResources {
                     node_id: node_id.clone(),

@@ -41,7 +41,7 @@ impl NodeAgentService {
         let lock = self.state.write().await.app_lock(id);
         tokio::time::timeout(LOCK_TIMEOUT, lock.lock_owned())
             .await
-            .map_err(|_| failed("The app is busy, try again later"))
+            .map_err(|_| Status::aborted("The app is busy, try again later"))
     }
 
     pub(super) async fn app_data(&self, id: &str) -> AppData {

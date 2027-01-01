@@ -3114,6 +3114,10 @@ async fn apps_move_if_new_limits_do_not_fit() {
     s.peer_resources.get_mut("B").unwrap().gpu = true;
     assert_eq!(s.needs_move(&with_gpu), Ok(true));
 
+    // A stopped app does not use its memory
+    s.orchestrator.apps.get_mut("x").unwrap().running = false;
+    assert!(s.needs_move(&app("x", "", 1.0, 6_500_000)).is_err());
+
     // It still has to move after another deploy, unless that lowers the limits
     let waiting = App {
         needs_move: true,
@@ -3124,12 +3128,36 @@ async fn apps_move_if_new_limits_do_not_fit() {
     assert_eq!(s.needs_move(&app("x", "", 2.5, 1_000_000)), Ok(true));
     assert_eq!(s.needs_move(&app("x", "", 1.0, 1_000_000)), Ok(false));
 
+    // B only has room for one of them, and it does not know the newest settings of its own
+    s.peer_resources.get_mut("B").unwrap().cpu.cpu_cores = 3;
+    s.orchestrator.apps.remove("waiting");
+    for (id, node_id, cpu_cores) in [("x", "A", 2.0), ("y", "A", 1.5), ("behind", "B", 0.2)] {
+        let waiting = App {
+            needs_move: true,
+            ..app(id, node_id, cpu_cores, 1)
+        };
+        s.orchestrator.apps.insert(id.to_string(), waiting);
+    }
+    s.orchestrator.apps.get_mut("neighbour").unwrap().cpu_cores = 0.1;
     s.raft.role = raft::Role::Leader;
     drop(s);
     let pool = ClientPool::new(test_token());
     agent::node::runner::handle_orchestrator_tick(&node.state, &pool).await;
+    assert_eq!(node.state.read().await.moving_apps.len(), 1);
+    // There is no compose file
+    for _ in 0..100 {
+        if node.state.read().await.moving_apps.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
     let s = node.state.read().await;
-    assert_eq!(s.moving_apps.iter().collect::<Vec<_>>(), ["x"]);
+    assert!(
+        s.refused_moves
+            .contains_key(&("x".to_string(), "B".to_string()))
+    );
+    let text = s.describe_move(&s.orchestrator.apps["x"]);
+    assert!(text.contains("moving failed"), "{}", text);
 }
 
 // Needs Docker, which would block the heartbeats on a single thread
@@ -3390,6 +3418,7 @@ volumes: {data: {}}
             let request = DeployAppRequest {
                 app: Some(App {
                     cpu_cores,
+                    bundle: make_bundle("test", compose),
                     ..app.clone()
                 }),
                 ..Default::default()
@@ -4434,7 +4463,7 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         drop(s);
         agent::node::runner::handle_orchestrator_tick(&leader.state, &pool).await;
         let s = leader.state.read().await;
-        assert_eq!(s.moving_apps.contains("failing"), moves);
+        assert_eq!(s.moving_apps.contains_key("failing"), moves);
     }
 
     for minutes in [0, 2, 3] {

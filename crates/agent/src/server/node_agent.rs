@@ -123,11 +123,8 @@ impl NodeAgentService {
                 let recovery = if app.running && app.node_id == s.raft.node_id && s.is_cut_off(app)
                 {
                     "stopped until this node reaches the others, or it could run twice".to_string()
-                } else if app.needs_move && s.moving_apps.contains(&app.id) {
-                    "moving to a node with enough room".to_string()
                 } else if app.needs_move {
-                    "its node does not have enough room, moves once another one can take it"
-                        .to_string()
+                    s.describe_move(app)
                 } else {
                     s.recoveries.get(&app.id).cloned().unwrap_or_default()
                 };
