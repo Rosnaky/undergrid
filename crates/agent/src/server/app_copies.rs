@@ -24,7 +24,7 @@ use crate::{
         copies::{self, Key, key},
         data::AppData,
     },
-    node::state::save,
+    node::{discovery::rejoin_removed, state::save},
     orchestrator::now_ms,
     server::{
         app_data::{failed, fill_volumes, no_room, send_volumes},
@@ -673,19 +673,16 @@ impl NodeAgentService {
 
     /// Remove the only other node and become the leader, if this one can run the app
     async fn leave_pair(&self, peer: &str, app: &App) -> Result<(), String> {
-        let copies = self.list_own_copies().await;
-        if !copies
-            .iter()
-            .any(|c| key(c) == (app.id.clone(), app.created_ms))
-        {
+        if self.newest_copy(app).await.is_none() {
             return Err("No online machine has a copy of this app".to_string());
         }
-        {
+        let addr = {
             let s = self.state.read().await;
             if !s.has_room(&s.raft.node_id, app) {
                 return Err(no_room(&s.hostname));
             }
-        }
+            s.hostname_and_addr(peer).map(|(_, addr)| addr)
+        };
         let request = ForgetNodeRequest {
             node: peer.to_string(),
         };
@@ -693,6 +690,9 @@ impl NodeAgentService {
         let response = response.map_err(message)?.into_inner();
         if !response.success {
             return Err(response.error);
+        }
+        if let Some(addr) = addr {
+            rejoin_removed(self.state.clone(), self.client_pool.clone(), addr);
         }
         let start = Instant::now();
         while !matches!(self.state.read().await.raft.role, Role::Leader) {

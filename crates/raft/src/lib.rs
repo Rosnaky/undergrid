@@ -317,6 +317,16 @@ impl RaftNode {
                 success: false,
             };
         }
+        // Two nodes that removed each other can lead the same term, a new one decides who is right
+        if term == self.term && matches!(self.role, Role::Leader) {
+            self.step_down_to_follower(term + 1);
+            return RaftMessage::AppendEntriesResponse {
+                to: leader_id,
+                from: self.node_id.clone(),
+                term: self.term,
+                success: false,
+            };
+        }
 
         self.step_down_to_follower(term);
         self.leader_id = Some(leader_id.clone());

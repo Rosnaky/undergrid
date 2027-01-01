@@ -4444,6 +4444,7 @@ async fn last_node_of_two_takes_over_the_apps() {
     assert!(problem("web").await.contains("still running"));
     assert_eq!(a.state.read().await.raft.peers.len(), 1);
 
+    let port = b.port;
     shutdown_node(b);
     sleep(Duration::from_millis(200)).await;
     let states = [&a.state];
@@ -4456,6 +4457,13 @@ async fn last_node_of_two_takes_over_the_apps() {
         assert_eq!(s.orchestrator.apps["empty"].node_id, "B");
         assert!(!s.recoveries.contains_key("web"));
     }
+
+    // Without mDNS and Tailscale
+    let b = start_node("B", port).await;
+    sleep(Duration::from_secs(11)).await;
+    assert!(a.state.read().await.raft.is_peer_by_node_id("B"));
+    assert!(b.state.read().await.raft.is_peer_by_node_id("A"));
+    shutdown_node(b);
     shutdown_node(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
