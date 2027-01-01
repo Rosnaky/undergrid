@@ -317,6 +317,7 @@ fn ask_to_save(state: &mut State, changed: &[String]) {
     };
     let tab = &page.settings;
     let (files, deployment) = (tab.edited(), tab.deployment.clone());
+    let old = tab.files.clone().unwrap_or_default();
     let mut text = format!(
         "This deploys the app again with your changes to {}. All of its containers restart, \
          also if it is stopped now.",
@@ -329,7 +330,7 @@ fn ask_to_save(state: &mut State, changed: &[String]) {
         let postgres = lines.lines().filter(|l| l.starts_with("POSTGRES_"));
         postgres.map(str::to_string).collect()
     };
-    if env(&files) != env(tab.files.as_deref().unwrap_or_default()) {
+    if env(&files) != env(&old) {
         text += "\n\nPostgres only reads its POSTGRES_ values for a new database. \
                  Change the user or password in the database as well, \
                  or the app cannot log in anymore.";
@@ -346,7 +347,8 @@ fn ask_to_save(state: &mut State, changed: &[String]) {
             load(
                 state,
                 |mut client, app| async move {
-                    apps::replace_files(&mut client, &token, &app, &files, deployment).await?;
+                    apps::replace_files(&mut client, &token, &app, &old, &files, deployment)
+                        .await?;
                     apps::get_files(&mut client, &token, &app).await
                 },
                 |page, (files, deployment)| {
@@ -367,9 +369,7 @@ fn ask_for_folder(state: &mut State, folder: String) {
     let files = page.settings.files.clone().unwrap_or_default();
     state.ask(
         format!("Save the files to '{}'?", folder),
-        "Files with the same names there are replaced. The .env contains secrets. \
-         undergrid.toml is not included, so keep yours."
-            .to_string(),
+        "Files with the same names there are replaced. The .env contains secrets.".to_string(),
         "Save",
         Box::new(move |state| {
             let title = format!("Save files to {}", folder);

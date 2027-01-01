@@ -145,13 +145,22 @@ async fn check(mut client: Client, token: Token) {
     let env = files.iter_mut().find(|f| f.path == ".env").unwrap();
     assert_eq!(env.data, b"# secret\nPASSWORD=one\n");
     env.data = b"# secret\nPASSWORD=two\n".to_vec();
+    let old = files.clone();
+    let def = files.iter_mut().find(|f| f.path == "undergrid.toml");
+    def.unwrap()
+        .data
+        .extend(b"auto_recover_minutes = 10 # comment\n");
     let replace = async |client: &mut Client, deployment: &str| {
-        let old = deployment.to_string();
-        apps::replace_files(client, &token, "test", &files, old).await
+        let deployment = deployment.to_string();
+        apps::replace_files(client, &token, "test", &old, &files, deployment).await
     };
     replace(&mut client, &deployment).await.unwrap();
     let (new, _) = apps::get_files(&mut client, &token, "test").await.unwrap();
     assert!(new.iter().any(|f| f.data.ends_with(b"PASSWORD=two\n")));
+    assert!(new.iter().any(|f| f.data.ends_with(b"10 # comment\n")));
+    let known = apps::get_apps(&mut client).await.unwrap();
+    let app = known.apps[0].app.as_ref().unwrap();
+    assert_eq!(app.auto_recover_minutes, Some(10));
     let error = replace(&mut client, &deployment).await.unwrap_err();
     assert!(error.to_string().contains("changed meanwhile"), "{}", error);
 }

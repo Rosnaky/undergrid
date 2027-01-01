@@ -17,7 +17,7 @@ use mesh::{
         VolumeTarget, node_agent_client::NodeAgentClient, volume_data::Part,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, transport::Endpoint};
@@ -31,6 +31,7 @@ use crate::{
 /// A node that is left alone has to become the leader first
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(15);
 
+const APP_FILE: &str = "undergrid.toml";
 const COMPOSE_FILES: [&str; 4] = [
     "compose.yaml",
     "compose.yml",
@@ -46,12 +47,12 @@ pub enum Data {
     Fresh,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AppFile {
     app: AppDef,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AppDef {
     id: String,
@@ -64,6 +65,68 @@ struct AppDef {
     /// Files and folders that the containers mount
     #[serde(default)]
     files: Vec<String>,
+}
+
+impl AppDef {
+    fn parse(text: &str) -> Result<Self, Error> {
+        let file = toml::from_str::<AppFile>(text);
+        Ok(file
+            .map_err(|e| format!("Invalid {}: {}", APP_FILE, e))?
+            .app)
+    }
+
+    fn apply(self, app: App) -> App {
+        App {
+            id: self.id,
+            cpu_cores: self.cpu_cores,
+            memory_bytes: self.memory_bytes,
+            disk_bytes: self.disk_bytes,
+            gpu: self.gpu,
+            auto_recover_minutes: self.auto_recover_minutes,
+            ..app
+        }
+    }
+}
+
+fn find_def(files: &[BundledFile]) -> Result<AppDef, Error> {
+    let file = files.iter().find(|f| f.path == APP_FILE);
+    let file = file.ok_or_else(|| format!("{} is missing", APP_FILE))?;
+    AppDef::parse(std::str::from_utf8(&file.data)?)
+}
+
+/// The undergrid.toml of an app that was deployed without sending it
+fn write_def(app: App, bundled: &[BundledFile]) -> Result<BundledFile, Error> {
+    let mut files: Vec<String> = vec![];
+    for file in bundled {
+        let is_known = COMPOSE_FILES.contains(&&*file.path) || file.path == ".env";
+        // A folder comes before the files in it
+        if !is_known && !files.iter().any(|f| Path::new(&file.path).starts_with(f)) {
+            files.push(file.path.clone());
+        }
+    }
+    let app = AppDef {
+        id: app.id,
+        cpu_cores: app.cpu_cores,
+        memory_bytes: app.memory_bytes,
+        disk_bytes: app.disk_bytes,
+        gpu: app.gpu,
+        auto_recover_minutes: app.auto_recover_minutes,
+        files,
+    };
+    let text = toml::to_string(&AppFile { app })?;
+    Ok(BundledFile::new(APP_FILE, text.as_bytes()))
+}
+
+/// Use the values of a changed undergrid.toml
+fn apply_changes(app: App, old: &[BundledFile], new: &[BundledFile]) -> Result<App, Error> {
+    let def = find_def(new)?;
+    if def.id != app.id {
+        return Err("The id of an app cannot be changed, deploy a new app instead".into());
+    }
+    if def.files != find_def(old)?.files {
+        return Err("To change which files an app has, deploy it from its folder".into());
+    }
+    Ok(def.apply(app))
 }
 
 pub async fn get_apps(client: &mut Client) -> Result<GetAppsResponse, Error> {
@@ -119,8 +182,17 @@ pub async fn get_files(
     };
     let response = client.get_app_files(request).await.map_err(message)?;
     let sealed = response.into_inner().bundle;
-    let files = files::read_bundle(&secrets::open(token, app, &sealed)?)?;
+    let mut files = files::read_bundle(&secrets::open(token, app, &sealed)?)?;
+    if !files.iter().any(|f| f.path == APP_FILE) {
+        let known = get_apps(client).await?;
+        files.push(write_def(live_app(&known, app)?, &files)?);
+    }
     Ok((files, secrets::deployment(&sealed)))
+}
+
+fn live_app(known: &GetAppsResponse, app: &str) -> Result<App, Error> {
+    let found = live(known, app).and_then(|s| s.app.clone());
+    Ok(found.ok_or_else(|| format!("Unknown app {}", app))?)
 }
 
 /// Deploy changed files, unless another version than `replaces` runs by now
@@ -128,17 +200,17 @@ pub async fn replace_files(
     client: &mut Client,
     token: &Token,
     app: &str,
-    files: &[BundledFile],
+    old: &[BundledFile],
+    new: &[BundledFile],
     replaces: String,
 ) -> Result<String, Error> {
     let known = get_apps(client).await?;
-    let old = live(&known, app).and_then(|s| s.app.clone());
-    let old = old.ok_or_else(|| format!("Unknown app {}", app))?;
+    let changed = apply_changes(live_app(&known, app)?, old, new)?;
     let request = DeployAppRequest {
         app: Some(App {
-            bundle: secrets::seal(token, app, &files::write_bundle(files)?)?,
+            bundle: secrets::seal(token, app, &files::write_bundle(new)?)?,
             failed_nodes: Default::default(),
-            ..old
+            ..changed
         }),
         replaces,
     };
@@ -527,33 +599,26 @@ fn finish(response: ChangeAppResponse, done: String) -> Result<String, Error> {
 
 /// Read undergrid.toml and encrypt the files of the app
 pub fn load(dir: &Path, token: &Token) -> Result<App, Error> {
-    let path = dir.join("undergrid.toml");
+    let path = dir.join(APP_FILE);
     let contents = std::fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read '{}': {}", path.display(), e))?;
-    let def = toml::from_str::<AppFile>(&contents)
-        .map_err(|e| format!("Invalid TOML: {}", e))?
-        .app;
+    let def = AppDef::parse(&contents)?;
 
     let compose = COMPOSE_FILES
         .into_iter()
         .find(|f| dir.join(f).exists())
         .ok_or_else(|| format!("No docker-compose.yml in '{}'", dir.display()))?;
-    let mut paths = vec![compose.to_string()];
+    let mut paths = vec![APP_FILE.to_string(), compose.to_string()];
     if dir.join(".env").exists() {
         paths.push(".env".to_string());
     }
-    paths.extend(def.files);
+    paths.extend(def.files.iter().cloned());
 
-    Ok(App {
-        bundle: secrets::seal(token, &def.id, &files::bundle(dir, &paths)?)?,
-        id: def.id,
-        cpu_cores: def.cpu_cores,
-        memory_bytes: def.memory_bytes,
-        disk_bytes: def.disk_bytes,
-        gpu: def.gpu,
-        auto_recover_minutes: def.auto_recover_minutes,
+    let bundle = secrets::seal(token, &def.id, &files::bundle(dir, &paths)?)?;
+    Ok(def.apply(App {
+        bundle,
         ..Default::default()
-    })
+    }))
 }
 
 pub fn describe_copies(status: &AppStatus, known: &GetAppsResponse) -> String {
@@ -648,6 +713,44 @@ mod tests {
         let places = holders(&known, &newest_copies(&known)[0]);
         assert_eq!(places[0], "a");
         assert!(places[1].starts_with("b (copy from"), "{}", places[1]);
+    }
+
+    #[test]
+    fn undergrid_toml_can_be_changed() {
+        let file = |path: &str, text: &str| BundledFile::new(path, text.as_bytes());
+        let app = App {
+            id: "x".to_string(),
+            cpu_cores: 1.0,
+            memory_bytes: 5,
+            node_id: "node".to_string(),
+            auto_recover_minutes: Some(10),
+            ..Default::default()
+        };
+        let bundled = ["docker-compose.yml", ".env", "a", "a/b", "ab", "c/d"];
+        let bundled = bundled.map(|path| file(path, ""));
+        // Without the file in the bundle it is made from what runs
+        let old = [write_def(app.clone(), &bundled).unwrap()];
+        let text = String::from_utf8(old[0].data.clone()).unwrap();
+        assert!(text.contains(r#"files = ["a", "ab", "c/d"]"#), "{}", text);
+        assert_eq!(apply_changes(app.clone(), &old, &old).unwrap(), app);
+
+        let change = |from: &str, to: &str| {
+            assert!(text.contains(from));
+            let new = [file(APP_FILE, &text.replace(from, to))];
+            apply_changes(app.clone(), &old, &new).map_err(|e| e.to_string())
+        };
+        let changed = change("auto_recover_minutes = 10", "").unwrap();
+        assert_eq!(changed.auto_recover_minutes, None);
+        assert_eq!(changed.node_id, "node");
+        let changed = change("cpu_cores = 1.0", "cpu_cores = 2.5").unwrap();
+        assert_eq!(changed.cpu_cores, 2.5);
+        for (from, to, error) in [
+            (r#""x""#, r#""y""#, "id of an app"),
+            (r#""ab""#, r#""new""#, "from its folder"),
+            ("gpu", "gpus", "unknown field"),
+        ] {
+            assert!(change(from, to).unwrap_err().contains(error));
+        }
     }
 
     #[test]
