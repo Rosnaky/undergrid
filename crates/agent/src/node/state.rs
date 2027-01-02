@@ -19,6 +19,7 @@ use tokio::{
 };
 
 use crate::{
+    apps::deployment,
     config::DEFAULT_COPY_SPACE_GB,
     defines::{DISK_TIMEOUT, QUORUM_TIMEOUT_MS, SYNC_TIMEOUT_SECS},
     node::storage::Storage,
@@ -43,6 +44,13 @@ pub struct ClusterCopies {
     pub nodes: HashMap<String, NodeCopies>,
 }
 
+fn fits(node: &NodeResources, app: &App) -> bool {
+    node.available_cpu >= app.cpu_cores
+        && node.available_memory_bytes >= app.memory_bytes
+        && node.available_disk_bytes >= app.disk_bytes
+        && (!app.gpu || node.available_gpu > 0)
+}
+
 pub struct NodeState {
     pub hostname: String,
     pub bind_address: String,
@@ -57,8 +65,8 @@ pub struct NodeState {
     pub copy_errors: HashMap<String, String>, // app_id -> why there is no new copy
     pub copy_limit: u64,
     pub changed_apps: HashSet<String>, // got new files, maybe while they were stopped
-    pub moving_apps: HashSet<String>,  // being moved away from a node they fail on
-    pub refused_moves: HashMap<(String, String), std::time::Instant>, // app_id and node_id
+    pub moving_apps: HashMap<String, String>, // app_id -> node it moves to, as its own cannot run it
+    pub refused_moves: HashMap<(String, String), (std::time::Instant, String)>, // deployment and node_id -> reason
     /// Last contact with a majority that has the same jobs and apps
     pub last_synced: Option<(SystemTime, Instant)>,
     woke_at: Option<Instant>,
@@ -132,7 +140,7 @@ impl NodeState {
             copy_errors: HashMap::new(),
             copy_limit: DEFAULT_COPY_SPACE_GB * 1_000_000_000,
             changed_apps: HashSet::new(),
-            moving_apps: HashSet::new(),
+            moving_apps: HashMap::new(),
             refused_moves: HashMap::new(),
             last_synced: None,
             woke_at: None,
@@ -440,6 +448,12 @@ impl NodeState {
         self.started_at.elapsed().as_secs()
     }
 
+    /// Whether a node has the newest jobs and apps
+    pub fn is_current(&self, node_id: &str) -> bool {
+        let version = self.replicated.get(node_id);
+        node_id == self.raft.node_id || version.is_some_and(|v| *v >= self.raft.data_version)
+    }
+
     /// True if a majority has this version of the jobs
     pub fn is_committed(&self, version: DataVersion) -> bool {
         let holders = self
@@ -467,22 +481,111 @@ impl NodeState {
     /// Whether the app does not recover on this node
     pub fn is_failing(&self, app_id: &str, node_id: &str) -> bool {
         let report = self.app_reports.get(app_id);
-        report.is_some_and(|r| r.failing && r.node_id == node_id)
+        let app = self.orchestrator.apps.get(app_id);
+        // A new version has to fail first. While a copy is brought back there is more at the end
+        report.zip(app).is_some_and(|(r, app)| {
+            r.failing && r.node_id == node_id && r.deployment.starts_with(&deployment(app))
+        })
     }
 
     pub fn has_room(&self, node_id: &str, app: &App) -> bool {
-        self.free_resources().iter().any(|node| {
-            node.node_id == node_id
-                && node.available_cpu >= app.cpu_cores
-                && node.available_memory_bytes >= app.memory_bytes
-                && node.available_disk_bytes >= app.disk_bytes
-                && (!app.gpu || node.available_gpu > 0)
-        })
+        // It may be on its way there already
+        let nodes = self.free_resources_without(Some(app));
+        nodes.iter().any(|n| n.node_id == node_id && fits(n, app))
+    }
+
+    /// Why an app is not on a node with enough room
+    pub fn describe_move(&self, app: &App) -> String {
+        if self.moving_apps.contains_key(&app.id) {
+            return "moving to a node with enough room".to_string();
+        }
+        let current = deployment(app);
+        let mut refused = self.refused_moves.iter();
+        match refused.find(|((refused, _), _)| *refused == current) {
+            Some((_, (_, e))) => format!("its node has not enough room, but moving failed: {}", e),
+            None => "its node has not enough room, moves once another one can take it".to_string(),
+        }
+    }
+
+    /// Another node that can take an app with its data
+    pub fn other_node(&self, app: &App) -> Option<String> {
+        let mut nodes = self.free_resources_without(Some(app));
+        nodes.retain(|n| {
+            let key = (deployment(app), n.node_id.clone());
+            // A node that is back may still have the volumes from before the copy was used
+            let is_known = app.restore.is_none() || self.knows_copies_of(&n.node_id);
+            is_known
+                && !self.refused_moves.contains_key(&key)
+                && !self.has_older_data(&n.node_id, &app.id)
+        });
+        self.orchestrator.find_other_node(app, &nodes)
+    }
+
+    /// Whether an app has to leave its node to run with new limits.
+    /// Fails if no node can run it with them
+    pub fn needs_move(&self, new: &App) -> Result<bool, String> {
+        let old = self.orchestrator.apps.get(&new.id);
+        let Some(old) = old.filter(|a| !a.node_id.is_empty()) else {
+            return Ok(false);
+        };
+        let limits = |a: &App| (a.cpu_cores, a.memory_bytes, a.disk_bytes, a.gpu);
+        if limits(new) == limits(old) {
+            return Ok(old.needs_move);
+        }
+        let is_larger = new.cpu_cores > old.cpu_cores
+            || new.memory_bytes > old.memory_bytes
+            || new.disk_bytes > old.disk_bytes
+            || new.gpu && !old.gpu;
+        let nodes = self.free_resources_without(Some(old));
+        let Some(node) = nodes.iter().find(|n| n.node_id == old.node_id) else {
+            if is_larger {
+                return Err(format!(
+                    "The free resources of {} are not known, so the limits of this app cannot be \
+                     raised now",
+                    old.hostname
+                ));
+            }
+            return Ok(old.needs_move);
+        };
+        if fits(node, new) && !(is_larger && old.needs_move) {
+            return Ok(false);
+        }
+        if !is_larger {
+            return Ok(old.needs_move);
+        }
+        let app = App {
+            node_id: old.node_id.clone(),
+            restore: old.restore,
+            ..new.clone()
+        };
+        if self.other_node(&app).is_none() {
+            return Err(format!(
+                "{} does not have enough free CPU, memory, disk or a GPU for these limits, \
+                 and no other node can take the app",
+                old.hostname
+            ));
+        }
+        Ok(true)
     }
 
     /// Free resources of each node
     pub fn free_resources(&self) -> Vec<NodeResources> {
-        let reserved = self.orchestrator.reserved_resources();
+        self.free_resources_without(None)
+    }
+
+    /// As if an app was not there
+    fn free_resources_without(&self, app: Option<&App>) -> Vec<NodeResources> {
+        let without = app.map(|a| a.id.as_str());
+        let mut reserved = self.orchestrator.reserved_resources(without);
+        for (id, target) in &self.moving_apps {
+            let moving = self.orchestrator.apps.get(id);
+            if let Some(app) = moving.filter(|a| a.node_id != *target && Some(&**id) != without) {
+                let node = reserved.entry(target).or_default();
+                node.0 += app.cpu_cores;
+                node.1 = node.1.saturating_add(app.memory_bytes);
+                node.2 = node.2.saturating_add(app.disk_bytes);
+            }
+        }
         self.last_snapshot
             .iter()
             .map(|snapshot| (&self.raft.node_id, snapshot))
@@ -490,6 +593,11 @@ impl NodeState {
             .map(|(node_id, snapshot)| {
                 let (cpu, memory, disk) =
                     reserved.get(node_id.as_str()).copied().unwrap_or_default();
+                // It uses at most this much
+                let (app_memory, app_disk) =
+                    app.filter(|a| a.node_id == *node_id).map_or((0, 0), |a| {
+                        (a.memory_bytes * u64::from(a.running), a.disk_bytes)
+                    });
                 // Tasks may not use all of their memory and disk yet
                 NodeResources {
                     node_id: node_id.clone(),
@@ -497,10 +605,12 @@ impl NodeState {
                     available_memory_bytes: snapshot
                         .memory
                         .memory_available_bytes
+                        .saturating_add(app_memory)
                         .min(snapshot.memory.memory_total_bytes.saturating_sub(memory)),
                     available_disk_bytes: snapshot
                         .disk
                         .disk_available_bytes
+                        .saturating_add(app_disk)
                         .min(snapshot.disk.disk_total_bytes.saturating_sub(disk)),
                     // Apps can share a GPU
                     available_gpu: snapshot.gpu as u32,

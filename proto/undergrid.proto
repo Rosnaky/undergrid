@@ -303,6 +303,8 @@ message App {
     string hostname = 13;
     // Starts on another node once its node is gone for this long, never if not set
     optional uint32 auto_recover_minutes = 14;
+    // Its node does not have enough room since the last deploy
+    bool needs_move = 15;
 }
 
 message Restore {
@@ -328,6 +330,8 @@ message AppReport {
     string error = 4;
     // Restarting did not help
     bool failing = 5;
+    // Which version of the app this is about
+    string deployment = 6;
 }
 
 message DeployAppRequest {

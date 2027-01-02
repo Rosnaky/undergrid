@@ -3068,6 +3068,109 @@ fn push_request(
     )
 }
 
+#[tokio::test]
+async fn apps_move_if_new_limits_do_not_fit() {
+    use mesh::undergrid::App;
+
+    let node = start_node("A", allocate_port()).await;
+    let other = start_node("B", allocate_port()).await;
+    wire_peers(&[&node, &other]).await;
+    // 4 cores, 8 MB of memory with 6 MB free
+    set_fake_resources(&node.state).await;
+    let app = |id: &str, node_id: &str, cpu_cores, memory_bytes| App {
+        id: id.to_string(),
+        node_id: node_id.to_string(),
+        cpu_cores,
+        memory_bytes,
+        disk_bytes: 1,
+        running: true,
+        ..Default::default()
+    };
+    let mut s = node.state.write().await;
+    for a in [
+        app("x", "A", 1.0, 1_000_000),
+        app("neighbour", "A", 2.0, 1_000_000),
+        app("away", "gone", 1.0, 1),
+        app("waiting", "", 1.0, 1),
+    ] {
+        s.orchestrator.apps.insert(a.id.clone(), a);
+    }
+    assert_eq!(s.needs_move(&app("new", "", 9.0, 1)), Ok(false));
+    assert_eq!(s.needs_move(&app("waiting", "", 9.0, 1)), Ok(false));
+    assert_eq!(s.needs_move(&app("away", "", 1.0, 1)), Ok(false));
+    assert!(s.needs_move(&app("away", "", 1.1, 1)).is_err());
+
+    assert_eq!(s.needs_move(&app("x", "", 2.0, 1_000_000)), Ok(false));
+    assert_eq!(s.needs_move(&app("x", "", 2.1, 1_000_000)), Ok(true));
+    assert!(s.needs_move(&app("x", "", 4.1, 1_000_000)).is_err());
+    // Its own memory is free as well
+    assert_eq!(s.needs_move(&app("x", "", 1.0, 7_000_000)), Ok(false));
+    assert!(s.needs_move(&app("x", "", 1.0, 7_000_001)).is_err());
+    let with_gpu = App {
+        gpu: true,
+        ..app("x", "", 1.0, 1_000_000)
+    };
+    assert!(s.needs_move(&with_gpu).is_err());
+    s.peer_resources.get_mut("B").unwrap().gpu = true;
+    assert_eq!(s.needs_move(&with_gpu), Ok(true));
+
+    // A stopped app does not use its memory
+    s.orchestrator.apps.get_mut("x").unwrap().running = false;
+    assert!(s.needs_move(&app("x", "", 1.0, 6_500_000)).is_err());
+
+    // It still has to move after another deploy, unless that lowers the limits
+    let waiting = App {
+        needs_move: true,
+        ..app("x", "A", 3.0, 1_000_000)
+    };
+    s.orchestrator.apps.insert("x".to_string(), waiting);
+    assert_eq!(s.needs_move(&app("x", "", 3.0, 1_000_000)), Ok(true));
+    assert_eq!(s.needs_move(&app("x", "", 2.5, 1_000_000)), Ok(true));
+    assert_eq!(s.needs_move(&app("x", "", 1.0, 1_000_000)), Ok(false));
+
+    // B only has room for one of them, and it does not know the newest settings of its own
+    s.peer_resources.get_mut("B").unwrap().cpu.cpu_cores = 3;
+    s.orchestrator.apps.remove("waiting");
+    for (id, node_id, cpu_cores) in [("x", "A", 2.0), ("y", "A", 1.5), ("behind", "B", 0.2)] {
+        let waiting = App {
+            needs_move: true,
+            ..app(id, node_id, cpu_cores, 1)
+        };
+        s.orchestrator.apps.insert(id.to_string(), waiting);
+    }
+    s.orchestrator.apps.get_mut("neighbour").unwrap().cpu_cores = 0.1;
+    // An app that is on its way only needs room once
+    s.moving_apps.insert("x".to_string(), "B".to_string());
+    let x = s.orchestrator.apps["x"].clone();
+    assert!(s.has_room("B", &x));
+    assert_eq!(s.other_node(&x).as_deref(), Some("B"));
+    assert!(!s.has_room("B", &s.orchestrator.apps["y"]));
+    s.moving_apps.clear();
+    s.raft.role = raft::Role::Leader;
+    drop(s);
+    let pool = ClientPool::new(test_token());
+    agent::node::runner::handle_orchestrator_tick(&node.state, &pool).await;
+    assert_eq!(node.state.read().await.moving_apps.len(), 1);
+    // There is no compose file
+    for _ in 0..100 {
+        if node.state.read().await.moving_apps.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let s = node.state.read().await;
+    let x = s.orchestrator.apps["x"].clone();
+    let text = s.describe_move(&x);
+    assert!(text.contains("moving failed"), "{}", text);
+    assert_eq!(s.other_node(&x), None);
+    // A new version can try it again
+    let new = App {
+        bundle: vec![1; 24],
+        ..x
+    };
+    assert_eq!(s.other_node(&new).as_deref(), Some("B"));
+}
+
 // Needs Docker, which would block the heartbeats on a single thread
 #[tokio::test(flavor = "multi_thread")]
 async fn app_moves_with_its_data() {
@@ -3220,12 +3323,14 @@ volumes: {data: {}}
     // It moves by itself if it does not recover
     let deadline = Instant::now() + Duration::from_secs(40);
     while place().await.node_id == nodes[old].node_id && Instant::now() < deadline {
+        let deployment = agent::apps::deployment(&place().await);
         // The real check of the app replaces the report
         for node in &nodes {
             let report = mesh::undergrid::AppReport {
                 app_id: "test".to_string(),
                 node_id: nodes[old].node_id.clone(),
                 failing: true,
+                deployment: deployment.clone(),
                 ..Default::default()
             };
             let mut s = node.state.write().await;
@@ -3309,6 +3414,48 @@ volumes: {data: {}}
         .unwrap();
     assert!(tar.starts_with(b"./"));
     assert!(!is_running(old));
+
+    // New limits that its node cannot fulfill move it with its data
+    for node in &nodes {
+        let mut guard = node.state.write().await;
+        let s = &mut *guard;
+        let snapshot = match s.raft.node_id == nodes[old].node_id {
+            true => s.last_snapshot.as_mut(),
+            false => s.peer_resources.get_mut(&nodes[old].node_id),
+        };
+        snapshot.unwrap().cpu.cpu_cores = 1;
+    }
+    let mut error = String::new();
+    for cpu_cores in [5.0, 3.0] {
+        for _ in 0..10 {
+            let request = DeployAppRequest {
+                app: Some(App {
+                    cpu_cores,
+                    bundle: make_bundle("test", compose),
+                    ..app.clone()
+                }),
+                ..Default::default()
+            };
+            error = match client.deploy_app(request).await {
+                Ok(response) => response.into_inner().error,
+                Err(e) => e.to_string(),
+            };
+            if error.is_empty() || error.contains("no other node") {
+                break;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+        if cpu_cores == 5.0 {
+            assert!(error.contains("no other node"), "{}", error);
+            assert_eq!(place().await.cpu_cores, 0.1);
+        }
+    }
+    assert_eq!(error, "");
+    wait_until(&|| is_deployed(new) && is_running(new) && !is_running(old)).await;
+    let moved = place().await;
+    assert_eq!(moved.node_id, nodes[new].node_id);
+    assert!(!moved.needs_move && moved.failed_nodes.is_empty());
+    assert_eq!(in_volume(&volume(new), files), expected);
 
     // Docker could still be starting containers
     let mut locks = vec![];
@@ -4329,7 +4476,16 @@ async fn apps_of_lost_nodes_start_elsewhere() {
         drop(s);
         agent::node::runner::handle_orchestrator_tick(&leader.state, &pool).await;
         let s = leader.state.read().await;
-        assert_eq!(s.moving_apps.contains("failing"), moves);
+        assert_eq!(s.moving_apps.contains_key("failing"), moves);
+    }
+
+    // Its report is about the version before
+    {
+        let mut s = leader.state.write().await;
+        assert!(s.is_failing("failing", &leader.node_id));
+        let app = s.orchestrator.apps.get_mut("failing").unwrap();
+        app.bundle = vec![1; 24];
+        assert!(!s.is_failing("failing", &leader.node_id));
     }
 
     for minutes in [0, 2, 3] {

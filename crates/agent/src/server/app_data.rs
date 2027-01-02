@@ -41,7 +41,7 @@ impl NodeAgentService {
         let lock = self.state.write().await.app_lock(id);
         tokio::time::timeout(LOCK_TIMEOUT, lock.lock_owned())
             .await
-            .map_err(|_| failed("The app is busy, try again later"))
+            .map_err(|_| Status::aborted("The app is busy, try again later"))
     }
 
     pub(super) async fn app_data(&self, id: &str) -> AppData {
@@ -168,8 +168,8 @@ impl NodeAgentService {
             self.placed_app(&req.app_id).await?;
         }
         let is_failing = (self.state.read().await).is_failing(&app.id, &app.node_id);
-        // A failing app may never have started
-        if !is_failing && !is_restoring {
+        // These may never have started with the current settings
+        if !is_failing && !app.needs_move && !is_restoring {
             self.own_app(&req.app_id).await?;
         }
         let (target_id, addr) = {
@@ -197,6 +197,12 @@ impl NodeAgentService {
             return Ok(());
         }
         if let Some(path) = data.unnamed_volume().await.map_err(failed)? {
+            if !is_failing && !data.is_deployed(&app) {
+                // The new version could have a name for it
+                return Err(Status::aborted(
+                    "The app is still starting, try again later",
+                ));
+            }
             return Err(failed(format!(
                 "The data in {} would be lost, add a named volume for it in docker-compose.yml",
                 path
@@ -263,7 +269,8 @@ impl NodeAgentService {
                 return Err(failed("The app is already on this node or unknown"));
             }
             if !s.has_room(&s.raft.node_id, &app) {
-                return Err(failed(no_room(&s.hostname)));
+                // The free memory changes all the time
+                return Err(Status::aborted(no_room(&s.hostname)));
             }
         }
         let data = self.app_data(&app.id).await;

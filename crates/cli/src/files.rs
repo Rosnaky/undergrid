@@ -76,16 +76,21 @@ impl BundledFile {
 }
 
 pub fn read_bundle(bundle: &[u8]) -> Result<Vec<BundledFile>, Error> {
-    let mut files = vec![];
+    let mut files: Vec<BundledFile> = vec![];
     for entry in Archive::new(GzDecoder::new(bundle)).entries()? {
         let mut entry = entry?;
         let mut data = vec![];
         entry.read_to_end(&mut data)?;
-        files.push(BundledFile {
+        let file = BundledFile {
             header: entry.header().clone(),
             path: entry.path()?.to_string_lossy().replace('\\', "/"),
             data,
-        });
+        };
+        // A file is there twice if `files` has its folder as well
+        match files.iter_mut().find(|f| f.path == file.path) {
+            Some(old) => *old = file,
+            None => files.push(file),
+        }
     }
     Ok(files)
 }
@@ -255,7 +260,7 @@ mod tests {
             .status();
         #[cfg(unix)]
         assert!(pipe.unwrap().success());
-        let paths = ["./config", ".env"].map(String::from);
+        let paths = ["./config", ".env", "./.env"].map(String::from);
         let bundle = bundle(&dir, &paths).unwrap();
         let mut files = read_bundle(&bundle).unwrap();
         let env = files.iter_mut().find(|f| f.path == ".env").unwrap();
@@ -265,6 +270,7 @@ mod tests {
         let env = files.iter().find(|f| f.path == ".env").unwrap();
         assert_eq!(env.data, b"A=longer");
         assert_eq!(files.iter().filter(|f| f.is_dir()).count(), 2);
+        assert_eq!(files.iter().filter(|f| f.path == ".env").count(), 1);
 
         let saved = root.join("saved");
         fs::create_dir(&saved).unwrap();

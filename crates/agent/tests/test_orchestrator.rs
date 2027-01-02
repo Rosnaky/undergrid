@@ -694,7 +694,7 @@ fn apps_stay_on_their_node() {
     let mut o = Orchestrator::new(DrfScheduler);
     o.deploy_app(app("web", false)).unwrap();
     assert!(o.place_apps(&[app_node("A", 0)]));
-    assert_eq!(o.reserved_resources()["A"], (1.0, 1000, 1000));
+    assert_eq!(o.reserved_resources(None)["A"], (1.0, 1000, 1000));
 
     // The data is still on A
     o.requeue_lost_tasks(|_| false);
@@ -793,7 +793,17 @@ fn failing_app_does_not_return_to_a_node_it_failed_on() {
         deployment: agent::apps::deployment(&o.apps["a"]),
         restore: None,
     };
+    // A move that is taken back is still needed
+    o.apps.get_mut("a").unwrap().needs_move = true;
+    let back = mesh::undergrid::AssignAppRequest {
+        from_node_id: "B".to_string(),
+        to_node_id: "A".to_string(),
+        ..request.clone()
+    };
+    o.assign_app(&back).unwrap();
+    assert!(o.apps["a"].needs_move);
     o.assign_app(&request).unwrap();
+    assert!(!o.apps["a"].needs_move);
     o.mark_failed("a", "A");
     assert_eq!(o.find_other_node(&o.apps["a"], &nodes), None);
 

@@ -123,6 +123,8 @@ impl NodeAgentService {
                 let recovery = if app.running && app.node_id == s.raft.node_id && s.is_cut_off(app)
                 {
                     "stopped until this node reaches the others, or it could run twice".to_string()
+                } else if app.needs_move && app.running && hostname.is_some() {
+                    s.describe_move(app)
                 } else {
                     s.recoveries.get(&app.id).cloned().unwrap_or_default()
                 };
@@ -885,7 +887,7 @@ impl NodeAgent for NodeAgentService {
         if let Some(mut leader) = self.leader().await? {
             return leader.deploy_app(req).await;
         }
-        let app = req
+        let mut app = req
             .app
             .ok_or_else(|| Status::invalid_argument("Missing app"))?;
         let dir = self.state.read().await.apps_dir();
@@ -904,6 +906,16 @@ impl NodeAgent for NodeAgentService {
                 error: error.to_string(),
             }));
         }
+        let needs_move = self.state.read().await.needs_move(&app);
+        app.needs_move = match needs_move {
+            Ok(needs_move) => needs_move,
+            Err(error) => {
+                return Ok(Response::new(ChangeAppResponse {
+                    accepted: false,
+                    error,
+                }));
+            }
+        };
         self.change_apps(|o| match req.replaces.as_str() {
             "" => o.deploy_app(app),
             replaces => o.replace_app(app, replaces),

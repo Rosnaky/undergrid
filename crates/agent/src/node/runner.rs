@@ -7,8 +7,10 @@ use mesh::undergrid::{App, AppendEntriesRequest, MoveAppRequest};
 use raft::{RaftMessage, Role};
 use runtime::task::TaskSpec;
 use tokio::sync::RwLock;
+use tonic::{Code, Status};
 
 use crate::{
+    apps::deployment,
     client::{
         client_pool::ClientPool, dispatch_task, remove_peer, replicate_jobs, send_append_entries,
         send_vote_request,
@@ -19,6 +21,9 @@ use crate::{
 
 /// Wait before asking a node again that could not take an app, since each try can stop it
 const REFUSED_MOVE_DELAY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Wait before asking a busy or restarting node again. Longer than its check of the apps, which needs the same lock
+const BUSY_MOVE_DELAY: Duration = Duration::from_secs(15);
 
 const REPLICATE_RETRY_DELAY: Duration = Duration::from_millis(500);
 
@@ -233,40 +238,33 @@ async fn send_jobs_to_followers(state: &Arc<RwLock<NodeState>>, pool: &ClientPoo
     }
 }
 
-/// Move apps that do not recover to another node, together with their data
-fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, pool: &ClientPool) {
+/// Move apps that do not recover or have no room to another node, together with their data
+fn reschedule_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, pool: &ClientPool) {
     s.refused_moves
-        .retain(|_, at| at.elapsed() < REFUSED_MOVE_DELAY);
-    let failing: Vec<App> = s
+        .retain(|_, (at, _)| at.elapsed() < REFUSED_MOVE_DELAY);
+    let to_move: Vec<App> = s
         .orchestrator
         .apps
         .values()
         .filter(|app| {
-            app.running && !s.moving_apps.contains(&app.id) && s.is_failing(&app.id, &app.node_id)
+            app.running
+                && !s.moving_apps.contains_key(&app.id)
+                && s.is_current(&app.node_id)
+                && (app.needs_move || s.is_failing(&app.id, &app.node_id))
         })
         .cloned()
         .collect();
-    for app in failing {
+    for app in to_move {
         let addr = if app.node_id == s.raft.node_id {
             Some(format!("http://{}:{}", s.bind_address, s.port))
         } else {
             s.raft.get_peer_addr(&app.node_id)
         };
-        let mut nodes = s.free_resources();
-        nodes.retain(|n| {
-            let key = (app.id.clone(), n.node_id.clone());
-            // A node that is back may still have the volumes from before the copy was used
-            let is_known = app.restore.is_none() || s.knows_copies_of(&n.node_id);
-            is_known
-                && !s.refused_moves.contains_key(&key)
-                && !s.has_older_data(&n.node_id, &app.id)
-        });
-        let (Some(addr), Some(target)) = (addr, s.orchestrator.find_other_node(&app, &nodes))
-        else {
+        let (Some(addr), Some(target)) = (addr, s.other_node(&app)) else {
             continue;
         };
-        tracing::warn!(app = %app.id, from = %app.node_id, to = %target, "App keeps failing, moving it");
-        s.moving_apps.insert(app.id.clone());
+        tracing::warn!(app = %app.id, from = %app.node_id, to = %target, "App cannot stay on its node, moving it");
+        s.moving_apps.insert(app.id.clone(), target.clone());
         let (state, pool) = (Arc::clone(state), pool.clone());
         tokio::spawn(async move {
             let request = MoveAppRequest {
@@ -274,14 +272,22 @@ fn reschedule_failing_apps(state: &Arc<RwLock<NodeState>>, s: &mut NodeState, po
                 hostname: target.clone(),
             };
             let result = match pool.open(&addr) {
-                Ok(mut node) => node.move_app(request).await.map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
+                Ok(mut node) => node.move_app(request).await,
+                Err(e) => Err(Status::unavailable(e.to_string())),
             };
+            let is_busy = (result.as_ref())
+                .is_err_and(|e| matches!(e.code(), Code::Aborted | Code::Unavailable));
+            if is_busy {
+                tokio::time::sleep(BUSY_MOVE_DELAY).await;
+            }
             let mut s = state.write().await;
             s.moving_apps.remove(&app.id);
             if let Err(e) = result {
                 tracing::warn!(app = %app.id, "Could not move app: {}", e);
-                s.refused_moves.insert((app.id, target), Instant::now());
+                if !is_busy {
+                    let reason = (Instant::now(), e.message().to_string());
+                    s.refused_moves.insert((deployment(&app), target), reason);
+                }
             }
         });
     }
@@ -339,7 +345,7 @@ pub async fn handle_orchestrator_tick(state: &Arc<RwLock<NodeState>>, pool: &Cli
             s.jobs_changed();
         }
 
-        reschedule_failing_apps(state, s, pool);
+        reschedule_apps(state, s, pool);
 
         all_dispatches
     };

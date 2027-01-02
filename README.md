@@ -58,7 +58,7 @@ To install your own changes, run `./install.sh` in the repository again. It keep
 The PC does not have to be a node, but it has to be on the same tailnet. Enter the Tailscale address of any node, and the token from `~/.undergrid/token` on that node. The token is saved in the same place on this PC, so only do this on a PC you trust.
 
 Open an app to look inside of it on whichever machine it runs
-- **Settings:** the `.env` and the other files it was deployed with. Saving deploys the app again.
+- **Settings:** the `.env`, `undergrid.toml` and the other files it was deployed with. Saving deploys the app again, which restarts it. The `id` and `files` in `undergrid.toml` can only be changed in the folder.
 - **Files:** look at the files in its volumes and edit text files up to 1 MB. The app stays on.
 - **Commands:** run a command inside of one of its containers. For a database, use the tool that is in its container, like `psql -U <user> -c "select * from items limit 20"` for Postgres.
 
@@ -138,7 +138,7 @@ undergrid --node http://<NODE_IP>:7070 app status
 undergrid --node http://<NODE_IP>:7070 app logs <app> [service]
 ```
 
-Deploy again to update an app. This also pulls new images. `app stop` and `app start` keep everything in place. An app also stays on its node when that node goes offline, until you [recover it](#copies-of-apps) or [Undergrid does](#recovering-automatically).
+Deploy again to update an app. This also pulls new images. If you raise its limits above what is free on its node, it moves to another node with its data. If no node has enough room, the deploy is refused and the app keeps running as before. `app stop` and `app start` keep everything in place. An app also stays on its node when that node goes offline, until you [recover it](#copies-of-apps) or [Undergrid does](#recovering-automatically).
 
 A service that crashes is restarted. If it has a `healthcheck` in `docker-compose.yml` and a `restart` policy, it is also restarted when it becomes unhealthy. The wait between restarts grows up to 5 minutes, and `app status` shows the health and how often a service was restarted.
 
